@@ -8,7 +8,14 @@ import { createActivity, createLifecycle, startPolling } from './lifecycle.js'
 import { createController } from './controller.js'
 import { readResult, readSessionEvents } from './history.js'
 import { restoreChiefPreset } from './chief-session.js'
-import { chiefWorkspaceTitle, reconcileChiefWorkspaces, cleanupStaleChiefWorkspaces, resolveDshHomePath } from './workspaces.js'
+import {
+  chiefWorkspaceTitle,
+  reconcileChiefWorkspaces,
+  cleanupStaleChiefWorkspaces,
+  resolveDshHomePath,
+  readKnownChiefWorkspaceIds,
+  recordKnownChiefWorkspaceIds,
+} from './workspaces.js'
 
 export const name = 'independent-chief'
 export const inject = ['tools', 'agents', 'systemPrompt', 'sessionController', 'sessions', 'sessionTitle', 'workspaceRegistry', 'connection', 'agentPresets', 'subprocess']
@@ -59,13 +66,22 @@ export function apply(ctx, config = {}) {
     }
     return ids
   }
-  const knownWorkspaceIdsFor = state => new Set(Array.isArray(state?.chiefWorkspaceIds) ? state.chiefWorkspaceIds : [])
+  const knownWorkspaceIdsFor = async state => {
+    const ids = new Set(Array.isArray(state?.chiefWorkspaceIds) ? state.chiefWorkspaceIds : [])
+    for (const id of await readKnownChiefWorkspaceIds(dshHome)) ids.add(id)
+    return ids
+  }
   const recordChiefWorkspaceId = async (state, id) => {
     if (!id) return
     const existing = Array.isArray(state.chiefWorkspaceIds) ? state.chiefWorkspaceIds : []
     if (!existing.includes(id)) {
       state.chiefWorkspaceIds = [...existing, id]
-      await store.save()
+      if (store) await store.save()
+    }
+    try {
+      await recordKnownChiefWorkspaceIds(dshHome, [id])
+    } catch (error) {
+      console.warn('[Chief] Unable to persist workspace ledger:', error.message)
     }
   }
   async function syncWorkspaces(state) {
@@ -75,7 +91,7 @@ export function apply(ctx, config = {}) {
     internalWorkspaceId = activeWorkspace?.id
     if (activeWorkspace?.id && store) await recordChiefWorkspaceId(state, activeWorkspace.id)
     const protectedWorkspaceIds = protectedWorkspaceIdsFor(state)
-    const knownWorkspaceIds = knownWorkspaceIdsFor(state)
+    const knownWorkspaceIds = await knownWorkspaceIdsFor(state)
     const { projectPaths, projectSessionIds } = projectRefs(state)
     try {
       const report = await reconcileChiefWorkspaces({
@@ -133,6 +149,11 @@ export function apply(ctx, config = {}) {
         if (store.state.route?.sessionId === previous) store.state.route = { ...store.state.route, sessionId }
       }
       await store.save()
+      try {
+        await recordKnownChiefWorkspaceIds(dshHome, [workspace.id])
+      } catch (error) {
+        console.warn('[Chief] Unable to persist workspace ledger:', error.message)
+      }
       return sessionId
     })().finally(() => { binding = undefined })
     return binding
@@ -299,12 +320,13 @@ export function apply(ctx, config = {}) {
           else if (body.endpoint === 'board') value = { ...controller.list(), chiefSessionId: store.state.chiefSessionId, internalWorkspaceId, workspaceStatus, route: store.state.route, sessionRecovery: store.state.sessionRecovery }
           else if (body.endpoint === 'cleanup-workspaces') {
             const scope = body.payload?.scope ?? 'empty'
+            const targetIds = Array.isArray(body.payload?.targetIds) ? body.payload.targetIds : undefined
             const { projectPaths, projectSessionIds } = projectRefs(store.state)
             const protectedWorkspaceIds = protectedWorkspaceIdsFor(store.state)
-            const knownWorkspaceIds = knownWorkspaceIdsFor(store.state)
+            const knownWorkspaceIds = await knownWorkspaceIdsFor(store.state)
             value = await cleanupStaleChiefWorkspaces({
               ctx, directory, activeWorkspaceId: internalWorkspaceId,
-              protectedWorkspaceIds, knownWorkspaceIds, dshHome, projectPaths, projectSessionIds, scope,
+              protectedWorkspaceIds, knownWorkspaceIds, dshHome, projectPaths, projectSessionIds, scope, targetIds,
             })
             if (value.removed.length > 0) {
               lastCleanup = { removed: value.removed, backupPath: value.backupPath }
@@ -314,7 +336,7 @@ export function apply(ctx, config = {}) {
               ...value,
               removed: value.removed.length > 0 ? value.removed : lastCleanup.removed,
               backupPath: value.backupPath ?? lastCleanup.backupPath,
-              error: undefined,
+              error: value.error,
             }
           }
           else if (body.endpoint === 'command') value = await controller.command(body.payload.line, body.payload.sessionId)

@@ -95,6 +95,7 @@ test('reconcile removes missing Chief workspaces with backup, marks existing sta
       ctx: { workspaceRegistry: backed.registry },
       directory: homeC,
       activeWorkspaceId: 'ws-c',
+      knownWorkspaceIds: new Set(['ws-a', 'ws-b', 'ws-c']),
       dshHome: root,
       projectPaths: new Set([userProject]),
       projectSessionIds: new Set(['proj-sess']),
@@ -112,6 +113,7 @@ test('reconcile removes missing Chief workspaces with backup, marks existing sta
       title: 'Chief (home-b · 旧)',
       sessionCount: 1,
       empty: false,
+      confirmed: true,
     })
 
     // Backup holds the full pre-cleanup state (all 4 workspaces).
@@ -223,6 +225,7 @@ test('cleanup fails closed when workspace.json cannot be located for backup', as
         ctx: { workspaceRegistry: registry },
         directory: homeActive,
         activeWorkspaceId: 'ws-active',
+        knownWorkspaceIds: new Set(['ws-missing']),
         dshHome: root,
       }),
       /Cannot back up workspace registry before cleanup/,
@@ -323,6 +326,7 @@ test('cleanup aborts without deleting if workspace.json backup fails', async () 
         ctx: { workspaceRegistry: backed.registry },
         directory: homeActive,
         activeWorkspaceId: 'ws-active',
+        knownWorkspaceIds: new Set(['ws-missing']),
         dshHome: root,
       }),
       /EACCES|EPERM/,
@@ -332,5 +336,194 @@ test('cleanup aborts without deleting if workspace.json backup fails', async () 
   } finally {
     await chmod(storagesDir, 0o755).catch(() => {})
     await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('unconfirmed legacy missing workspaces are surfaced for review instead of auto-deleted', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'chief-ws-unconfirmed-'))
+  try {
+    const storagesDir = join(root, 'storages')
+    await mkdir(storagesDir, { recursive: true })
+    const storageFile = join(storagesDir, 'workspace.json')
+    const homeActive = join(root, 'chief-active')
+    const unmounted = join(root, 'ordinary-unmounted')
+    await mkdir(join(homeActive, 'workspace'), { recursive: true })
+
+    const backed = createJsonBackedRegistry(storageFile, {
+      global: { workspaceIds: ['ws-active', 'ws-unmounted'] },
+      tables: {
+        workspaces: {
+          'ws-active': { path: join(homeActive, 'workspace'), title: 'Chief (chief-active)', sessionIds: ['s-active'] },
+          'ws-unmounted': { path: join(unmounted, 'workspace'), title: 'Chief', sessionIds: ['s-ordinary'] },
+        },
+      },
+    })
+    await backed.init()
+
+    const report = await reconcileChiefWorkspaces({
+      ctx: { workspaceRegistry: backed.registry },
+      directory: homeActive,
+      activeWorkspaceId: 'ws-active',
+      knownWorkspaceIds: new Set(['ws-active']),
+      dshHome: root,
+    })
+
+    assert.equal(report.removed.length, 0)
+    assert.equal(report.backupPath, null)
+    assert.equal(report.stale.length, 1)
+    assert.deepEqual(report.stale[0], {
+      id: 'ws-unmounted',
+      path: join(unmounted, 'workspace'),
+      title: 'Chief',
+      sessionCount: 1,
+      empty: false,
+      confirmed: false,
+      missingDir: true,
+    })
+    assert.deepEqual((await backed.readPersisted()).global.workspaceIds, ['ws-active', 'ws-unmounted'])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('manual stale cleanup respects previewed targetIds and never deletes unreadable workspaces', async () => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) return
+  const root = await mkdtemp(join(tmpdir(), 'chief-ws-targets-'))
+  const blockedParent = join(root, 'blocked-home')
+  try {
+    const storagesDir = join(root, 'storages')
+    await mkdir(storagesDir, { recursive: true })
+    const storageFile = join(storagesDir, 'workspace.json')
+    const homeActive = join(root, 'chief-active')
+    const homeStaleA = join(root, 'chief-stale-a')
+    const homeStaleB = join(root, 'chief-stale-b')
+    await mkdir(join(homeActive, 'workspace'), { recursive: true })
+    await mkdir(join(homeStaleA, 'workspace'), { recursive: true })
+    await mkdir(join(homeStaleB, 'workspace'), { recursive: true })
+    await mkdir(join(blockedParent, 'workspace'), { recursive: true })
+    await chmod(blockedParent, 0o000)
+
+    const backed = createJsonBackedRegistry(storageFile, {
+      global: { workspaceIds: ['ws-active', 'ws-stale-a', 'ws-stale-b', 'ws-blocked'] },
+      tables: {
+        workspaces: {
+          'ws-active': { path: join(homeActive, 'workspace'), title: 'Chief (chief-active)', sessionIds: ['s-active'] },
+          'ws-stale-a': { path: join(homeStaleA, 'workspace'), title: 'Chief (chief-stale-a · 旧)', sessionIds: ['s-a'] },
+          'ws-stale-b': { path: join(homeStaleB, 'workspace'), title: 'Chief (chief-stale-b · 旧)', sessionIds: ['s-b'] },
+          'ws-blocked': { path: join(blockedParent, 'workspace'), title: 'Chief', sessionIds: ['s-blocked'] },
+        },
+      },
+    })
+    await backed.init()
+
+    // Even when scope='stale', passing targetIds=['ws-stale-a'] only deletes ws-stale-a;
+    // ws-stale-b is kept and ws-blocked is skipped as unreadable.
+    const targeted = await cleanupStaleChiefWorkspaces({
+      ctx: { workspaceRegistry: backed.registry },
+      directory: homeActive,
+      activeWorkspaceId: 'ws-active',
+      knownWorkspaceIds: new Set(['ws-active', 'ws-stale-a', 'ws-stale-b', 'ws-blocked']),
+      dshHome: root,
+      scope: 'stale',
+      targetIds: ['ws-stale-a', 'ws-blocked'],
+    })
+    assert.deepEqual(targeted.removed.map(r => r.id), ['ws-stale-a'])
+    assert.deepEqual(targeted.stale.map(s => s.id), ['ws-stale-b'])
+    assert.deepEqual(targeted.unreadable.map(u => u.id), ['ws-blocked'])
+    assert.ok(targeted.error?.includes('unreadable'))
+    assert.deepEqual((await backed.readPersisted()).global.workspaceIds, ['ws-active', 'ws-stale-b', 'ws-blocked'])
+  } finally {
+    await chmod(blockedParent, 0o755).catch(() => {})
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('board cleanupError survives polling renders and cleanup buttons send displayed targetIds', async () => {
+  const { createBoard } = await import('./board.js')
+  const makeEl = tag => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      className: '',
+      textContent: '',
+      hidden: false,
+      disabled: false,
+      type: '',
+      onclick: null,
+      children: [],
+      attributes: new Map(),
+      set innerHTML(val) {
+        this._innerHTML = val
+        if (String(val).includes('chief-project-board')) {
+          const summary = makeEl('p'); summary.className = 'chief-summary'
+          const recovery = makeEl('p'); recovery.className = 'chief-recovery'
+          const workspaces = makeEl('div'); workspaces.className = 'chief-workspaces'; workspaces.hidden = true
+          const cleanupError = makeEl('div'); cleanupError.className = 'chief-cleanup-error'; cleanupError.hidden = true
+          const error = makeEl('p'); error.className = 'chief-error'
+          const cards = makeEl('div'); cards.className = 'chief-cards'
+          this.children = [summary, recovery, workspaces, cleanupError, error, cards]
+        }
+      },
+      setAttribute(k, v) { this.attributes.set(k, v) },
+      append(...nodes) { this.children.push(...nodes) },
+      replaceChildren(...nodes) { this.children = [...nodes] },
+      querySelector(sel) {
+        if (sel.startsWith('.')) {
+          const cls = sel.slice(1)
+          const queue = [...this.children]
+          while (queue.length) {
+            const node = queue.shift()
+            if (node.className === cls) return node
+            if (node.children) queue.push(...node.children)
+          }
+        }
+        return null
+      },
+    }
+    return el
+  }
+  const oldDoc = globalThis.document
+  globalThis.document = {
+    createElement(tag) {
+      return makeEl(tag)
+    },
+  }
+  try {
+    const calls = []
+    const board = createBoard({
+      async onCleanupWorkspaces(payload) { calls.push(payload) },
+    })
+    const state = {
+      projects: [],
+      memoryError: '',
+      workspaceStatus: {
+        stale: [
+          { id: 'ws-e1', title: 'Chief (a · 旧)', path: '/a', sessionCount: 0, empty: true, confirmed: true },
+          { id: 'ws-s1', title: 'Chief (b · 旧)', path: '/b', sessionCount: 2, empty: false, confirmed: true },
+        ],
+        removed: [],
+      },
+    }
+    board.render(state)
+    board.cleanupError('清理失败：备份目录只读')
+    // Polling render must NOT overwrite cleanupError banner.
+    board.render(state)
+    const banner = board.root.querySelector('.chief-cleanup-error')
+    assert.equal(banner.hidden, false)
+    assert.equal(banner.children[0].textContent, '清理失败：备份目录只读')
+
+    // Click dismiss button clears the banner.
+    banner.children[1].onclick()
+    assert.equal(banner.hidden, true)
+
+    // Clicking the buttons sends exact displayed targetIds.
+    const actions = board.root.querySelector('.chief-workspace-actions')
+    await actions.children[0].onclick()
+    await actions.children[1].onclick()
+    assert.deepEqual(calls, [
+      { scope: 'empty', targetIds: ['ws-e1'] },
+      { scope: 'stale', targetIds: ['ws-e1', 'ws-s1'] },
+    ])
+  } finally {
+    globalThis.document = oldDoc
   }
 })

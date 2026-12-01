@@ -149,16 +149,36 @@ function createBoard({ onCleanupWorkspaces } = {}) {
 .chief-board details{margin-top:10px;font-size:12px}.chief-board summary{cursor:pointer;opacity:.7}
 .chief-board .chief-error{color:#c74a35}
 .chief-board .chief-workspaces{margin:12px 0;padding:12px;border:1px solid color-mix(in srgb,CanvasText 15%,transparent);border-radius:10px}
-.chief-board .chief-workspaces[hidden]{display:none}
+.chief-board .chief-workspaces[hidden],.chief-board .chief-cleanup-error[hidden]{display:none}
+.chief-board .chief-cleanup-error{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 0;padding:10px 12px;border:1px solid #c74a35;border-radius:8px;color:#c74a35}
 .chief-board .chief-workspace-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
-</style><section id="chief-project-board" aria-label="Chief \u9879\u76EE\u770B\u677F"><header><h2>\u9879\u76EE\u8FDB\u5EA6</h2></header><p class="chief-summary">\u6B63\u5728\u8BFB\u53D6\u9879\u76EE\u8BB0\u5F55\u2026</p><p class="chief-recovery" role="status"></p><div class="chief-workspaces" hidden></div><p class="chief-error" role="status"></p><div class="chief-cards"></div></section>`;
+</style><section id="chief-project-board" aria-label="Chief \u9879\u76EE\u770B\u677F"><header><h2>\u9879\u76EE\u8FDB\u5EA6</h2></header><p class="chief-summary">\u6B63\u5728\u8BFB\u53D6\u9879\u76EE\u8BB0\u5F55\u2026</p><p class="chief-recovery" role="status"></p><div class="chief-workspaces" hidden></div><div class="chief-cleanup-error" role="alert" hidden></div><p class="chief-error" role="status"></p><div class="chief-cards"></div></section>`;
   let previous;
   let previousWorkspaceSignature;
   let cleanupBusy = false;
+  const setCleanupError = (message) => {
+    const banner = root.querySelector(".chief-cleanup-error");
+    banner.replaceChildren();
+    if (!message) {
+      banner.hidden = true;
+      return;
+    }
+    const text = document.createElement("span");
+    text.textContent = message;
+    const close = document.createElement("button");
+    close.type = "button";
+    close.textContent = "\u5173\u95ED";
+    close.onclick = () => setCleanupError("");
+    banner.append(text, close);
+    banner.hidden = false;
+  };
   return {
     root,
     error(message) {
       root.querySelector(".chief-error").textContent = message;
+    },
+    cleanupError(message) {
+      setCleanupError(message);
     },
     render(state) {
       root.querySelector(".chief-error").textContent = state.memoryError ?? "";
@@ -193,38 +213,45 @@ function createBoard({ onCleanupWorkspaces } = {}) {
             for (const entry of stale) {
               const item = document.createElement("p");
               item.className = "chief-meta";
-              item.textContent = `${entry.title} \u2014 ${entry.path}\uFF08${entry.empty ? "\u7A7A\u5DE5\u4F5C\u533A" : `${entry.sessionCount} \u4E2A\u5386\u53F2\u4F1A\u8BDD`}\uFF09`;
+              const tags = [];
+              if (entry.missingDir) tags.push("\u76EE\u5F55\u4E0D\u5B58\u5728");
+              if (entry.confirmed === false) tags.push("\u672A\u786E\u8BA4\u5F52\u5C5E");
+              tags.push(entry.empty ? "\u7A7A\u5DE5\u4F5C\u533A" : `${entry.sessionCount} \u4E2A\u5386\u53F2\u4F1A\u8BDD`);
+              item.textContent = `${entry.title} \u2014 ${entry.path}\uFF08${tags.join(" \xB7 ")}\uFF09`;
               box.append(item);
             }
             if (typeof onCleanupWorkspaces === "function") {
               const actions = document.createElement("div");
               actions.className = "chief-workspace-actions";
-              const runCleanup = async (scope) => {
+              const runCleanup = async (scope, targetIds) => {
                 if (cleanupBusy) return;
                 cleanupBusy = true;
+                setCleanupError("");
                 try {
-                  await onCleanupWorkspaces(scope);
+                  await onCleanupWorkspaces({ scope, targetIds });
                 } finally {
                   cleanupBusy = false;
                 }
               };
-              if (stale.some((entry) => entry.empty)) {
+              const emptyTargets = stale.filter((entry) => entry.empty).map((entry) => entry.id);
+              if (emptyTargets.length > 0) {
                 const btn = document.createElement("button");
                 btn.type = "button";
                 btn.disabled = cleanupBusy;
                 btn.textContent = "\u6E05\u7406\u7A7A Chief \u5DE5\u4F5C\u533A";
                 btn.onclick = () => {
-                  void runCleanup("empty");
+                  void runCleanup("empty", emptyTargets);
                 };
                 actions.append(btn);
               }
               if (stale.some((entry) => !entry.empty)) {
+                const allTargetIds = stale.map((entry) => entry.id);
                 const btn = document.createElement("button");
                 btn.type = "button";
                 btn.disabled = cleanupBusy;
                 btn.textContent = "\u79FB\u9664\u65E7 Chief \u5DE5\u4F5C\u533A\u767B\u8BB0\uFF08\u4FDD\u7559\u76EE\u5F55\u4E0E\u65E5\u5FD7\uFF09";
                 btn.onclick = () => {
-                  void runCleanup("stale");
+                  void runCleanup("stale", allTargetIds);
                 };
                 actions.append(btn);
               }
@@ -305,14 +332,16 @@ function apply(ctx, config = {}) {
     return result.value;
   };
   const board = createBoard({
-    async onCleanupWorkspaces(scope) {
+    async onCleanupWorkspaces(request) {
+      const payload = typeof request === "string" ? { scope: request } : request;
       try {
-        const result = await call("cleanup-workspaces", { scope });
+        const result = await call("cleanup-workspaces", payload);
+        board.cleanupError("");
         await ctx.sessions.refresh();
         notify(result.removed.length ? `\u5DF2\u6E05\u7406 ${result.removed.length} \u4E2A\u65E7 Chief \u5DE5\u4F5C\u533A${result.backupPath ? `\uFF0C\u5907\u4EFD\uFF1A${result.backupPath}` : ""}` : "\u6CA1\u6709\u9700\u8981\u6E05\u7406\u7684\u65E7 Chief \u5DE5\u4F5C\u533A\u3002");
         await refresh();
       } catch (error) {
-        board.error(`\u6E05\u7406\u65E7 Chief \u5DE5\u4F5C\u533A\u5931\u8D25\uFF1A${error.message}`);
+        board.cleanupError(`\u6E05\u7406\u65E7 Chief \u5DE5\u4F5C\u533A\u5931\u8D25\uFF1A${error.message}`);
       }
     }
   });

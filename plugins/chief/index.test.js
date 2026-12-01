@@ -224,6 +224,7 @@ test('switching Chief home distinguishes titles, cleans missing workspaces, and 
     },
   }
   await writeFile(storageFile, JSON.stringify(doc, null, 2))
+  await writeFile(join(dshRoot, 'independent-chief-workspaces.json'), JSON.stringify({ ids: ['ws-a', 'ws-b'] }, null, 2))
   const createdWorkspaces = []
   const sessionWorkspaces = []
   const makeEntity = id => ({
@@ -285,7 +286,7 @@ test('switching Chief home distinguishes titles, cleans missing workspaces, and 
     assert.deepEqual(opened.workspaceStatus.removed.map(w => w.id), ['ws-a'])
     assert.equal(opened.workspaceStatus.backupPath, board.workspaceStatus.backupPath)
 
-    const cleaned = (await mock.request('cleanup-workspaces', { scope: 'empty' })).value
+    const cleaned = (await mock.request('cleanup-workspaces', { scope: 'empty', targetIds: ['ws-b'] })).value
     assert.deepEqual(cleaned.removed.map(w => w.id), ['ws-b'])
     assert.deepEqual(cleaned.stale, [])
     assert.ok(cleaned.backupPath)
@@ -296,5 +297,109 @@ test('switching Chief home distinguishes titles, cleans missing workspaces, and 
     if (oldDshHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = oldDshHome
     await rm(dshRoot, { recursive: true, force: true })
+  }
+})
+
+test('confirmed Chief workspace ownership persists across custom config.home directories outside DSH_HOME', async () => {
+  const dshRoot = await mkdtemp(join(tmpdir(), 'chief-dsh-ledger-'))
+  const externalRoot = await mkdtemp(join(tmpdir(), 'chief-external-homes-'))
+  const oldDshHome = process.env.DSH_HOME
+  process.env.DSH_HOME = dshRoot
+  const customHomeA = join(externalRoot, 'custom-alpha')
+  const customHomeB = join(externalRoot, 'custom-beta')
+  const storages = join(dshRoot, 'storages')
+  const storageFile = join(storages, 'workspace.json')
+  const { mkdir } = await import('node:fs/promises')
+  await mkdir(storages, { recursive: true })
+  await mkdir(customHomeA, { recursive: true })
+  await mkdir(customHomeB, { recursive: true })
+
+  const doc = { global: { workspaceIds: [] }, tables: { workspaces: {} } }
+  await writeFile(storageFile, JSON.stringify(doc, null, 2))
+  let nextWsId = 1
+  let nextSessId = 1
+  const makeEntity = id => ({
+    get id() { return id },
+    get path() { return doc.tables.workspaces[id].path },
+    get title() { return doc.tables.workspaces[id].title },
+    get sessionIds() { return doc.tables.workspaces[id].sessionIds },
+    async setTitle(next) { doc.tables.workspaces[id].title = next; await writeFile(storageFile, JSON.stringify(doc, null, 2)) },
+  })
+  const makeRegistry = () => ({
+    list: () => doc.global.workspaceIds.map(makeEntity),
+    resolveByPath: async target => {
+      const id = doc.global.workspaceIds.find(entry => doc.tables.workspaces[entry].path === target)
+      return id ? makeEntity(id) : undefined
+    },
+    create: async (target, title) => {
+      const id = `ws-ext-${nextWsId++}`
+      doc.tables.workspaces[id] = { path: target, title, sessionIds: [] }
+      doc.global.workspaceIds.unshift(id)
+      await writeFile(storageFile, JSON.stringify(doc, null, 2))
+      return makeEntity(id)
+    },
+    delete: async id => {
+      if (!doc.tables.workspaces[id]) return false
+      doc.global.workspaceIds = doc.global.workspaceIds.filter(entry => entry !== id)
+      delete doc.tables.workspaces[id]
+      await writeFile(storageFile, JSON.stringify(doc, null, 2))
+      return true
+    },
+  })
+
+  const mock1 = host()
+  mock1.ctx.workspaceRegistry = makeRegistry()
+  mock1.ctx.sessionController.create = async ({ workspaceId }) => {
+    const sessionId = `chief-ext-${nextSessId++}`
+    doc.tables.workspaces[workspaceId].sessionIds.push(sessionId)
+    await writeFile(storageFile, JSON.stringify(doc, null, 2))
+    return { sessionId }
+  }
+  apply(mock1.ctx, { home: customHomeA })
+  const effect1 = mock1.effects.get('independent chief store')
+
+  let effect2
+  try {
+    await eventually(async () => (await mock1.request('state')).ok)
+    const board1 = (await mock1.request('board')).value
+    assert.equal(board1.internalWorkspaceId, 'ws-ext-1')
+    assert.equal(doc.tables.workspaces['ws-ext-1'].title, 'Chief (custom-alpha)')
+    await effect1.dispose()
+
+    // Switch to a completely different custom config.home outside DSH_HOME.
+    const mock2 = host()
+    mock2.ctx.workspaceRegistry = makeRegistry()
+    mock2.ctx.sessionController.create = async ({ workspaceId }) => {
+      const sessionId = `chief-ext-${nextSessId++}`
+      doc.tables.workspaces[workspaceId].sessionIds.push(sessionId)
+      await writeFile(storageFile, JSON.stringify(doc, null, 2))
+      return { sessionId }
+    }
+    apply(mock2.ctx, { home: customHomeB })
+    effect2 = mock2.effects.get('independent chief store')
+    await eventually(async () => (await mock2.request('state')).ok)
+
+    const board2 = (await mock2.request('board')).value
+    assert.equal(board2.internalWorkspaceId, 'ws-ext-2')
+    assert.equal(doc.tables.workspaces['ws-ext-2'].title, 'Chief (custom-beta)')
+    // The previous custom-home workspace outside DSH_HOME is recognized via the DSH_HOME ledger.
+    assert.equal(board2.workspaceStatus.stale.length, 1)
+    assert.equal(board2.workspaceStatus.stale[0].id, 'ws-ext-1')
+    assert.equal(board2.workspaceStatus.stale[0].title, 'Chief (custom-alpha · 旧)')
+    assert.equal(board2.workspaceStatus.stale[0].confirmed, true)
+
+    // Removing the old custom-home directory triggers confirmed auto-cleanup on next open.
+    await rm(customHomeA, { recursive: true, force: true })
+    const opened = (await mock2.request('open')).value
+    assert.deepEqual(opened.workspaceStatus.removed.map(w => w.id), ['ws-ext-1'])
+    assert.equal(opened.workspaceStatus.stale.length, 0)
+    assert.ok(opened.workspaceStatus.backupPath)
+  } finally {
+    await effect2?.dispose()
+    await effect1.dispose().catch(() => {})
+    if (oldDshHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = oldDshHome
+    await rm(dshRoot, { recursive: true, force: true })
+    await rm(externalRoot, { recursive: true, force: true })
   }
 })

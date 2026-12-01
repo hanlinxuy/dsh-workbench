@@ -20,16 +20,18 @@ export function apply(ctx, config = {}) {
     return result.value
   }
   const board = createBoard({
-    async onCleanupWorkspaces(scope) {
+    async onCleanupWorkspaces(request) {
+      const payload = typeof request === 'string' ? { scope: request } : request
       try {
-        const result = await call('cleanup-workspaces', { scope })
+        const result = await call('cleanup-workspaces', payload)
+        board.cleanupError('')
         await ctx.sessions.refresh()
         notify(result.removed.length
           ? `已清理 ${result.removed.length} 个旧 Chief 工作区${result.backupPath ? `，备份：${result.backupPath}` : ''}`
           : '没有需要清理的旧 Chief 工作区。')
         await refresh()
       } catch (error) {
-        board.error(`清理旧 Chief 工作区失败：${error.message}`)
+        board.cleanupError(`清理旧 Chief 工作区失败：${error.message}`)
       }
     },
   })

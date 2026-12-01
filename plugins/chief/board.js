@@ -15,15 +15,33 @@ export function createBoard({ onCleanupWorkspaces } = {}) {
 .chief-board details{margin-top:10px;font-size:12px}.chief-board summary{cursor:pointer;opacity:.7}
 .chief-board .chief-error{color:#c74a35}
 .chief-board .chief-workspaces{margin:12px 0;padding:12px;border:1px solid color-mix(in srgb,CanvasText 15%,transparent);border-radius:10px}
-.chief-board .chief-workspaces[hidden]{display:none}
+.chief-board .chief-workspaces[hidden],.chief-board .chief-cleanup-error[hidden]{display:none}
+.chief-board .chief-cleanup-error{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 0;padding:10px 12px;border:1px solid #c74a35;border-radius:8px;color:#c74a35}
 .chief-board .chief-workspace-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
-</style><section id="chief-project-board" aria-label="Chief 项目看板"><header><h2>项目进度</h2></header><p class="chief-summary">正在读取项目记录…</p><p class="chief-recovery" role="status"></p><div class="chief-workspaces" hidden></div><p class="chief-error" role="status"></p><div class="chief-cards"></div></section>`
+</style><section id="chief-project-board" aria-label="Chief 项目看板"><header><h2>项目进度</h2></header><p class="chief-summary">正在读取项目记录…</p><p class="chief-recovery" role="status"></p><div class="chief-workspaces" hidden></div><div class="chief-cleanup-error" role="alert" hidden></div><p class="chief-error" role="status"></p><div class="chief-cards"></div></section>`
   let previous
   let previousWorkspaceSignature
   let cleanupBusy = false
+  const setCleanupError = message => {
+    const banner = root.querySelector('.chief-cleanup-error')
+    banner.replaceChildren()
+    if (!message) {
+      banner.hidden = true
+      return
+    }
+    const text = document.createElement('span')
+    text.textContent = message
+    const close = document.createElement('button')
+    close.type = 'button'
+    close.textContent = '关闭'
+    close.onclick = () => setCleanupError('')
+    banner.append(text, close)
+    banner.hidden = false
+  }
   return {
     root,
     error(message) { root.querySelector('.chief-error').textContent = message },
+    cleanupError(message) { setCleanupError(message) },
     render(state) {
       root.querySelector('.chief-error').textContent = state.memoryError ?? ''
       root.querySelector('.chief-recovery').textContent = state.sessionRecovery
@@ -58,32 +76,39 @@ export function createBoard({ onCleanupWorkspaces } = {}) {
             for (const entry of stale) {
               const item = document.createElement('p')
               item.className = 'chief-meta'
-              item.textContent = `${entry.title} — ${entry.path}（${entry.empty ? '空工作区' : `${entry.sessionCount} 个历史会话`}）`
+              const tags = []
+              if (entry.missingDir) tags.push('目录不存在')
+              if (entry.confirmed === false) tags.push('未确认归属')
+              tags.push(entry.empty ? '空工作区' : `${entry.sessionCount} 个历史会话`)
+              item.textContent = `${entry.title} — ${entry.path}（${tags.join(' · ')}）`
               box.append(item)
             }
             if (typeof onCleanupWorkspaces === 'function') {
               const actions = document.createElement('div')
               actions.className = 'chief-workspace-actions'
-              const runCleanup = async scope => {
+              const runCleanup = async (scope, targetIds) => {
                 if (cleanupBusy) return
                 cleanupBusy = true
-                try { await onCleanupWorkspaces(scope) }
+                setCleanupError('')
+                try { await onCleanupWorkspaces({ scope, targetIds }) }
                 finally { cleanupBusy = false }
               }
-              if (stale.some(entry => entry.empty)) {
+              const emptyTargets = stale.filter(entry => entry.empty).map(entry => entry.id)
+              if (emptyTargets.length > 0) {
                 const btn = document.createElement('button')
                 btn.type = 'button'
                 btn.disabled = cleanupBusy
                 btn.textContent = '清理空 Chief 工作区'
-                btn.onclick = () => { void runCleanup('empty') }
+                btn.onclick = () => { void runCleanup('empty', emptyTargets) }
                 actions.append(btn)
               }
               if (stale.some(entry => !entry.empty)) {
+                const allTargetIds = stale.map(entry => entry.id)
                 const btn = document.createElement('button')
                 btn.type = 'button'
                 btn.disabled = cleanupBusy
                 btn.textContent = '移除旧 Chief 工作区登记（保留目录与日志）'
-                btn.onclick = () => { void runCleanup('stale') }
+                btn.onclick = () => { void runCleanup('stale', allTargetIds) }
                 actions.append(btn)
               }
               box.append(actions)
