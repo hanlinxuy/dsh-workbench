@@ -147,7 +147,23 @@ export function createGateway({ config, credentials, fetchImpl = fetch, now = Da
           if(req.socket.remoteAddress!=='127.0.0.1'){res.writeHead(403);return res.end()}
           const chunks=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>4*1024*1024){res.writeHead(413);return res.end()}chunks.push(chunk)}
           const response=await handle(new Request(`http://127.0.0.1:${config.port}${req.url}`,{method:req.method,headers:req.headers,...(['GET','HEAD'].includes(req.method)?{}:{body:Buffer.concat(chunks)})}),abort.signal)
-          res.writeHead(response.status,Object.fromEntries(response.headers));if(response.body)await pipeline(Readable.fromWeb(response.body),res,{signal:abort.signal});else res.end()
+          if (!response.body) { res.writeHead(response.status, Object.fromEntries(response.headers)); return res.end() }
+          const reader = response.body.getReader()
+          let first
+          try { first = await reader.read() } catch (error) { reader.releaseLock(); throw error }
+          res.writeHead(response.status, Object.fromEntries(response.headers))
+          if (first.done) { reader.releaseLock(); return res.end() }
+          async function* chunksFromFirst() {
+            try {
+              yield first.value
+              while (true) {
+                const next = await reader.read()
+                if (next.done) break
+                yield next.value
+              }
+            } finally { reader.releaseLock() }
+          }
+          await pipeline(Readable.from(chunksFromFirst()), res, { signal: abort.signal })
         }
         void serve().catch(error => {
           if (abort.signal.aborted) logger.info({ event: 'cancelled' })

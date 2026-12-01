@@ -95,6 +95,11 @@ test('HTTP timeouts fail only their request before and after streaming starts', 
   if (attempt === 1) return
   if (attempt === 2) {
    res.writeHead(200, { 'content-type': 'text/event-stream' })
+   res.flushHeaders()
+   return
+  }
+  if (attempt === 3) {
+   res.writeHead(200, { 'content-type': 'text/event-stream' })
    res.write('data: started\n\n')
    return
   }
@@ -115,6 +120,11 @@ test('HTTP timeouts fail only their request before and after streaming starts', 
   const timeout = await send()
   assert.equal(timeout.status, 504)
   assert.deepEqual(await timeout.json(), { error: 'Gateway request timed out' })
+
+  // Upstream sends SSE headers but times out before first event -> still returns 504.
+  const headerOnlyTimeout = await send()
+  assert.equal(headerOnlyTimeout.status, 504)
+  assert.deepEqual(await headerOnlyTimeout.json(), { error: 'Gateway request timed out' })
 
   const stream = await send()
   assert.equal(stream.status, 200)
