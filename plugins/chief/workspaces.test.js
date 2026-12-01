@@ -193,10 +193,108 @@ test('explicit cleanup distinguishes empty vs stale scopes and creates backups b
   }
 })
 
-test('isChiefWorkspace never matches ordinary workspaces with non-Chief names', () => {
-  assert.equal(isChiefWorkspace({ id: '1', path: '/a/b/workspace', title: 'my-project', sessionIds: [] }), false)
-  assert.equal(isChiefWorkspace({ id: '2', path: '/a/b/repo', title: 'Chief', sessionIds: [] }), false)
-  assert.equal(isChiefWorkspace({ id: '3', path: '/a/b/workspace', title: 'Chief (home-a)', sessionIds: [] }), true)
+test('isChiefWorkspace never matches ordinary workspaces outside DSH_HOME or with non-Chief names', () => {
+  assert.equal(isChiefWorkspace({ id: '1', path: '/a/b/workspace', title: 'my-project', sessionIds: [] }, { dshHome: '/a' }), false)
+  assert.equal(isChiefWorkspace({ id: '2', path: '/a/b/repo', title: 'Chief', sessionIds: [] }, { dshHome: '/a' }), false)
+  // Ordinary repository outside DSH_HOME named "Chief" is never misclassified.
+  assert.equal(isChiefWorkspace({ id: '3', path: '/repos/team/workspace', title: 'Chief', sessionIds: [] }, { dshHome: '/Users/alice/.dsh' }), false)
+  // Legacy Chief workspace inside DSH_HOME is recognized.
+  assert.equal(isChiefWorkspace({ id: '4', path: '/Users/alice/.dsh/home-a/workspace', title: 'Chief (home-a)', sessionIds: [] }, { dshHome: '/Users/alice/.dsh' }), true)
+  // Explicit tracked Chief workspace ID outside DSH_HOME is recognized.
+  assert.equal(isChiefWorkspace({ id: '5', path: '/custom/chief-home/workspace', title: 'Chief', sessionIds: [] }, { dshHome: '/Users/alice/.dsh', knownWorkspaceIds: new Set(['5']) }), true)
+})
+
+test('cleanup fails closed when workspace.json cannot be located for backup', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'chief-ws-nobak-'))
+  try {
+    const homeActive = join(root, 'chief-active')
+    const homeMissing = join(root, 'chief-missing')
+    await mkdir(join(homeActive, 'workspace'), { recursive: true })
+    let deleted = false
+    const registry = {
+      list: () => [
+        { id: 'ws-active', path: join(homeActive, 'workspace'), title: 'Chief (chief-active)', sessionIds: [] },
+        { id: 'ws-missing', path: join(homeMissing, 'workspace'), title: 'Chief', sessionIds: [] },
+      ],
+      delete: async () => { deleted = true; return true },
+    }
+    await assert.rejects(
+      reconcileChiefWorkspaces({
+        ctx: { workspaceRegistry: registry },
+        directory: homeActive,
+        activeWorkspaceId: 'ws-active',
+        dshHome: root,
+      }),
+      /Cannot back up workspace registry before cleanup/,
+    )
+    assert.equal(deleted, false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('empty cleanup never deletes non-empty workspaces even if their directory is missing, and unreadable dirs are never auto-deleted', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'chief-ws-edge-'))
+  const storagesDir = join(root, 'storages')
+  const blockedParent = join(root, 'blocked-home')
+  try {
+    await mkdir(storagesDir, { recursive: true })
+    const storageFile = join(storagesDir, 'workspace.json')
+    const homeActive = join(root, 'chief-active')
+    const homeMissingWithSessions = join(root, 'chief-old-sessions')
+    await mkdir(join(homeActive, 'workspace'), { recursive: true })
+    await mkdir(join(blockedParent, 'workspace'), { recursive: true })
+
+    const backed = createJsonBackedRegistry(storageFile, {
+      global: { workspaceIds: ['ws-active', 'ws-nonempty-missing', 'ws-blocked'] },
+      tables: {
+        workspaces: {
+          'ws-active': { path: join(homeActive, 'workspace'), title: 'Chief (chief-active)', sessionIds: ['s1'] },
+          'ws-nonempty-missing': { path: join(homeMissingWithSessions, 'workspace'), title: 'Chief (chief-old-sessions · 旧)', sessionIds: ['s-old'] },
+          'ws-blocked': { path: join(blockedParent, 'workspace'), title: 'Chief', sessionIds: [] },
+        },
+      },
+    })
+    await backed.init()
+
+    // scope='empty' must NOT delete ws-nonempty-missing because it has sessionCount > 0.
+    const emptyRes = await cleanupStaleChiefWorkspaces({
+      ctx: { workspaceRegistry: backed.registry },
+      directory: homeActive,
+      activeWorkspaceId: 'ws-active',
+      dshHome: root,
+      scope: 'empty',
+    })
+    assert.deepEqual(emptyRes.removed.map(r => r.id), ['ws-blocked'])
+    assert.deepEqual(emptyRes.stale.map(s => s.id), ['ws-nonempty-missing'])
+
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      await chmod(blockedParent, 0o000)
+      const backed2 = createJsonBackedRegistry(storageFile, {
+        global: { workspaceIds: ['ws-active', 'ws-blocked'] },
+        tables: {
+          workspaces: {
+            'ws-active': { path: join(homeActive, 'workspace'), title: 'Chief (chief-active)', sessionIds: ['s1'] },
+            'ws-blocked': { path: join(blockedParent, 'workspace'), title: 'Chief', sessionIds: [] },
+          },
+        },
+      })
+      await backed2.init()
+      const rec = await reconcileChiefWorkspaces({
+        ctx: { workspaceRegistry: backed2.registry },
+        directory: homeActive,
+        activeWorkspaceId: 'ws-active',
+        dshHome: root,
+      })
+      assert.equal(rec.removed.length, 0)
+      assert.equal(rec.unreadable.length, 1)
+      assert.ok(rec.error?.includes('unreadable'))
+      assert.deepEqual((await backed2.readPersisted()).global.workspaceIds, ['ws-active', 'ws-blocked'])
+    }
+  } finally {
+    await chmod(blockedParent, 0o755).catch(() => {})
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
 test('cleanup aborts without deleting if workspace.json backup fails', async () => {

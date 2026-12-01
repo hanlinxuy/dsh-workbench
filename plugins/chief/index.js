@@ -8,7 +8,7 @@ import { createActivity, createLifecycle, startPolling } from './lifecycle.js'
 import { createController } from './controller.js'
 import { readResult, readSessionEvents } from './history.js'
 import { restoreChiefPreset } from './chief-session.js'
-import { chiefWorkspaceTitle, reconcileChiefWorkspaces, cleanupStaleChiefWorkspaces } from './workspaces.js'
+import { chiefWorkspaceTitle, reconcileChiefWorkspaces, cleanupStaleChiefWorkspaces, resolveDshHomePath } from './workspaces.js'
 
 export const name = 'independent-chief'
 export const inject = ['tools', 'agents', 'systemPrompt', 'sessionController', 'sessions', 'sessionTitle', 'workspaceRegistry', 'connection', 'agentPresets', 'subprocess']
@@ -31,11 +31,12 @@ export function apply(ctx, config = {}) {
     return { stdout: stdout.text }
   }
 
-  const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh')
+  const dshHome = resolveDshHomePath(process.env.DSH_HOME, homedir())
   const directory = config.home ?? join(dshHome, 'independent-chief')
   let controller
   let store
   let internalWorkspaceId
+  let lastCleanup = { removed: [], backupPath: null }
   let workspaceStatus = { activeWorkspaceId: undefined, activeTitle: chiefWorkspaceTitle(directory), removed: [], stale: [], backupPath: null }
   let chiefSessionId = config.chiefSessionId
   let initialized = false
@@ -47,17 +48,58 @@ export function apply(ctx, config = {}) {
     projectPaths: new Set((state?.projects ?? []).map(p => p.directory).filter(Boolean)),
     projectSessionIds: new Set((state?.projects ?? []).map(p => p.sessionId).filter(Boolean)),
   })
+  const protectedWorkspaceIdsFor = state => {
+    const ids = new Set()
+    if (internalWorkspaceId) ids.add(internalWorkspaceId)
+    const boundSession = state?.chiefSessionId ?? chiefSessionId
+    if (boundSession && typeof ctx.workspaceRegistry?.list === 'function') {
+      for (const ws of ctx.workspaceRegistry.list()) {
+        if (Array.isArray(ws.sessionIds) && ws.sessionIds.includes(boundSession)) ids.add(ws.id)
+      }
+    }
+    return ids
+  }
+  const knownWorkspaceIdsFor = state => new Set(Array.isArray(state?.chiefWorkspaceIds) ? state.chiefWorkspaceIds : [])
+  const recordChiefWorkspaceId = async (state, id) => {
+    if (!id) return
+    const existing = Array.isArray(state.chiefWorkspaceIds) ? state.chiefWorkspaceIds : []
+    if (!existing.includes(id)) {
+      state.chiefWorkspaceIds = [...existing, id]
+      await store.save()
+    }
+  }
   async function syncWorkspaces(state) {
     const root = join(directory, 'workspace')
     await mkdir(root, { recursive: true })
     const activeWorkspace = await ctx.workspaceRegistry.resolveByPath(root).catch(() => undefined)
     internalWorkspaceId = activeWorkspace?.id
+    if (activeWorkspace?.id && store) await recordChiefWorkspaceId(state, activeWorkspace.id)
+    const protectedWorkspaceIds = protectedWorkspaceIdsFor(state)
+    const knownWorkspaceIds = knownWorkspaceIdsFor(state)
     const { projectPaths, projectSessionIds } = projectRefs(state)
     try {
-      workspaceStatus = await reconcileChiefWorkspaces({ ctx, directory, activeWorkspaceId: internalWorkspaceId, dshHome, projectPaths, projectSessionIds })
+      const report = await reconcileChiefWorkspaces({
+        ctx, directory, activeWorkspaceId: internalWorkspaceId,
+        protectedWorkspaceIds, knownWorkspaceIds, dshHome, projectPaths, projectSessionIds,
+      })
+      if (report.removed.length > 0) {
+        lastCleanup = { removed: report.removed, backupPath: report.backupPath }
+      }
+      workspaceStatus = {
+        ...report,
+        removed: report.removed.length > 0 ? report.removed : lastCleanup.removed,
+        backupPath: report.backupPath ?? lastCleanup.backupPath,
+      }
     } catch (error) {
       console.error('[Chief] Workspace reconciliation failed:', error.message)
-      workspaceStatus = { activeWorkspaceId: internalWorkspaceId, activeTitle: chiefWorkspaceTitle(directory), removed: [], stale: [], backupPath: null, error: error.message }
+      workspaceStatus = {
+        activeWorkspaceId: internalWorkspaceId,
+        activeTitle: chiefWorkspaceTitle(directory),
+        removed: lastCleanup.removed,
+        stale: [],
+        backupPath: lastCleanup.backupPath,
+        error: error.message,
+      }
     }
   }
   function ensureChiefSession() {
@@ -84,6 +126,8 @@ export function apply(ctx, config = {}) {
       chiefSessionId = sessionId
       installChiefTool(resolved.agent)
       store.state.chiefSessionId = sessionId
+      const existingIds = Array.isArray(store.state.chiefWorkspaceIds) ? store.state.chiefWorkspaceIds : []
+      if (!existingIds.includes(workspace.id)) store.state.chiefWorkspaceIds = [...existingIds, workspace.id]
       if (previous) {
         store.state.sessionRecovery = { recoveredFrom: previous, recoveredAt: new Date().toISOString() }
         if (store.state.route?.sessionId === previous) store.state.route = { ...store.state.route, sessionId }
@@ -256,8 +300,22 @@ export function apply(ctx, config = {}) {
           else if (body.endpoint === 'cleanup-workspaces') {
             const scope = body.payload?.scope ?? 'empty'
             const { projectPaths, projectSessionIds } = projectRefs(store.state)
-            value = await cleanupStaleChiefWorkspaces({ ctx, directory, activeWorkspaceId: internalWorkspaceId, dshHome, projectPaths, projectSessionIds, scope })
-            workspaceStatus = { ...workspaceStatus, ...value, error: undefined }
+            const protectedWorkspaceIds = protectedWorkspaceIdsFor(store.state)
+            const knownWorkspaceIds = knownWorkspaceIdsFor(store.state)
+            value = await cleanupStaleChiefWorkspaces({
+              ctx, directory, activeWorkspaceId: internalWorkspaceId,
+              protectedWorkspaceIds, knownWorkspaceIds, dshHome, projectPaths, projectSessionIds, scope,
+            })
+            if (value.removed.length > 0) {
+              lastCleanup = { removed: value.removed, backupPath: value.backupPath }
+            }
+            workspaceStatus = {
+              ...workspaceStatus,
+              ...value,
+              removed: value.removed.length > 0 ? value.removed : lastCleanup.removed,
+              backupPath: value.backupPath ?? lastCleanup.backupPath,
+              error: undefined,
+            }
           }
           else if (body.endpoint === 'command') value = await controller.command(body.payload.line, body.payload.sessionId)
           else throw new Error('Unknown endpoint')

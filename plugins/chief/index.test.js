@@ -280,6 +280,11 @@ test('switching Chief home distinguishes titles, cleans missing workspaces, and 
     assert.equal(board.workspaceStatus.stale[0].title, 'Chief (home-b · 旧)')
     assert.deepEqual(doc.global.workspaceIds, ['ws-created-1', 'ws-b'])
 
+    // Calling 'open' after startup must preserve the previous cleanup record and backupPath.
+    const opened = (await mock.request('open')).value
+    assert.deepEqual(opened.workspaceStatus.removed.map(w => w.id), ['ws-a'])
+    assert.equal(opened.workspaceStatus.backupPath, board.workspaceStatus.backupPath)
+
     const cleaned = (await mock.request('cleanup-workspaces', { scope: 'empty' })).value
     assert.deepEqual(cleaned.removed.map(w => w.id), ['ws-b'])
     assert.deepEqual(cleaned.stale, [])
