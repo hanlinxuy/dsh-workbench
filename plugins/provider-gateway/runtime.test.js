@@ -61,10 +61,10 @@ test('Retry-After delays next request without retrying a completion',async()=>{
 
 test('HTTP client disconnect aborts a live streaming upstream',async()=>{
  const reserve=createServer();await new Promise(r=>reserve.listen(0,'127.0.0.1',r));const port=reserve.address().port;await new Promise(r=>reserve.close(r))
- let upstreamSignal,done;const aborted=new Promise(resolve=>done=resolve)
- const g=fixture({config:{...config,port},fetchImpl:async(u,o)=>{upstreamSignal=o.signal;upstreamSignal.addEventListener('abort',done,{once:true});return new Response(new ReadableStream({start(c){c.enqueue(new TextEncoder().encode('data: streamed\n\n'))},cancel(){}}),{headers:{'content-type':'text/event-stream'}})}})
+ let upstreamSignal,done,markCancelled;const aborted=new Promise(resolve=>done=resolve);const cancelled=new Promise(resolve=>markCancelled=resolve)
+ const g=fixture({config:{...config,port},fetchImpl:async(u,o)=>{upstreamSignal=o.signal;upstreamSignal.addEventListener('abort',done,{once:true});return new Response(new ReadableStream({start(c){c.enqueue(new TextEncoder().encode('data: streamed\n\n'))},cancel(){markCancelled(true)}}),{headers:{'content-type':'text/event-stream'}})}})
  await g.start()
- try{const r=await fetch(`http://127.0.0.1:${port}/a/v1/chat/completions`,{method:'POST',headers:{'x-gateway-token':'local-test-token'},body:JSON.stringify(chat)});const reader=r.body.getReader();assert.match(new TextDecoder().decode((await reader.read()).value),/streamed/);await reader.cancel();await Promise.race([aborted,new Promise((_,reject)=>{const t=setTimeout(()=>reject(Error('cancel not propagated')),2000);t.unref()})]);assert.equal(upstreamSignal.aborted,true)}finally{await g.close()}
+ try{const r=await fetch(`http://127.0.0.1:${port}/a/v1/chat/completions`,{method:'POST',headers:{'x-gateway-token':'local-test-token'},body:JSON.stringify(chat)});const reader=r.body.getReader();assert.match(new TextDecoder().decode((await reader.read()).value),/streamed/);await reader.cancel();await Promise.race([Promise.all([aborted,cancelled]),new Promise((_,reject)=>{const t=setTimeout(()=>reject(Error('cancel not propagated')),2000);t.unref()})]);assert.equal(upstreamSignal.aborted,true);assert.equal(await cancelled,true)}finally{await g.close()}
 })
 
 test('authentication is mandatory, precedes routes, and rotates without restart',async()=>{
@@ -136,5 +136,44 @@ test('HTTP timeouts fail only their request before and after streaming starts', 
  } finally {
   await g.close()
   await new Promise(resolve => { upstream.close(resolve); upstream.closeAllConnections() })
+ }
+})
+
+test('HTTP transport connect timeout maps to 504 while connection refused stays 502', async () => {
+ const reserve = createServer()
+ await new Promise(resolve => reserve.listen(0, '127.0.0.1', resolve))
+ const { port } = reserve.address()
+ await new Promise(resolve => reserve.close(resolve))
+
+ let call = 0
+ const g = fixture({
+  config: { ...config, port },
+  fetchImpl: async () => {
+   call++
+   if (call === 1) {
+    throw new TypeError('fetch failed', {
+     cause: Object.assign(new Error('Connect Timeout Error'), { code: 'UND_ERR_CONNECT_TIMEOUT' }),
+    })
+   }
+   throw new TypeError('fetch failed', {
+    cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }),
+   })
+  },
+ })
+ const send = () => fetch(`http://127.0.0.1:${port}/a/v1/chat/completions`, {
+  method: 'POST', headers: { 'x-gateway-token': 'local-test-token' },
+  body: JSON.stringify(chat), signal: AbortSignal.timeout(5000),
+ })
+ try {
+  await g.start()
+  const timedOut = await send()
+  assert.equal(timedOut.status, 504)
+  assert.deepEqual(await timedOut.json(), { error: 'Gateway request timed out' })
+
+  const refused = await send()
+  assert.equal(refused.status, 502)
+  assert.deepEqual(await refused.json(), { error: 'Gateway request failed; inspect backend settings' })
+ } finally {
+  await g.close()
  }
 })
