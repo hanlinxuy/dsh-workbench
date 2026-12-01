@@ -1,6 +1,6 @@
 // A read-only native main panel; the existing DSH workspace and conversation remain
 // the only editing/navigation surface. All dynamic content is rendered as text.
-export function createBoard() {
+export function createBoard({ onCleanupWorkspaces } = {}) {
   const root = document.createElement('div')
   root.className = 'chief-board'
   root.innerHTML = `<style>
@@ -14,8 +14,13 @@ export function createBoard() {
 .chief-board p{margin:6px 0;white-space:pre-wrap;overflow-wrap:anywhere}.chief-board .chief-meta{opacity:.7;font-size:12px}.chief-board .chief-attention{border-left:3px solid #d29839;padding-left:10px}
 .chief-board details{margin-top:10px;font-size:12px}.chief-board summary{cursor:pointer;opacity:.7}
 .chief-board .chief-error{color:#c74a35}
-</style><section id="chief-project-board" aria-label="Chief 项目看板"><header><h2>项目进度</h2></header><p class="chief-summary">正在读取项目记录…</p><p class="chief-recovery" role="status"></p><p class="chief-error" role="status"></p><div class="chief-cards"></div></section>`
+.chief-board .chief-workspaces{margin:12px 0;padding:12px;border:1px solid color-mix(in srgb,CanvasText 15%,transparent);border-radius:10px}
+.chief-board .chief-workspaces[hidden]{display:none}
+.chief-board .chief-workspace-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+</style><section id="chief-project-board" aria-label="Chief 项目看板"><header><h2>项目进度</h2></header><p class="chief-summary">正在读取项目记录…</p><p class="chief-recovery" role="status"></p><div class="chief-workspaces" hidden></div><p class="chief-error" role="status"></p><div class="chief-cards"></div></section>`
   let previous
+  let previousWorkspaceSignature
+  let cleanupBusy = false
   return {
     root,
     error(message) { root.querySelector('.chief-error').textContent = message },
@@ -23,6 +28,69 @@ export function createBoard() {
       root.querySelector('.chief-error').textContent = state.memoryError ?? ''
       root.querySelector('.chief-recovery').textContent = state.sessionRecovery
         ? '上次的 Chief 会话已不存在，已新建。项目记录和记忆已保留。' : ''
+      const wsStatus = state.workspaceStatus
+      const wsSignature = JSON.stringify({ wsStatus, cleanupBusy })
+      if (wsSignature !== previousWorkspaceSignature) {
+        previousWorkspaceSignature = wsSignature
+        const box = root.querySelector('.chief-workspaces')
+        box.replaceChildren()
+        const stale = wsStatus?.stale ?? []
+        const removed = wsStatus?.removed ?? []
+        const hasInfo = stale.length > 0 || removed.length > 0 || Boolean(wsStatus?.error)
+        box.hidden = !hasInfo
+        if (hasInfo) {
+          if (removed.length > 0) {
+            const note = document.createElement('p')
+            note.textContent = `已清理 ${removed.length} 个旧/失效 Chief 工作区登记${wsStatus.backupPath ? `（清理前已备份：${wsStatus.backupPath}）` : ''}。`
+            box.append(note)
+          }
+          if (wsStatus?.error) {
+            const err = document.createElement('p')
+            err.className = 'chief-error'
+            err.textContent = `工作区整理未完成：${wsStatus.error}`
+            box.append(err)
+          }
+          if (stale.length > 0) {
+            const heading = document.createElement('p')
+            heading.className = 'chief-attention'
+            heading.textContent = `检测到 ${stale.length} 个历史 Chief 工作区（已标记为旧，不会写入新会话）：`
+            box.append(heading)
+            for (const entry of stale) {
+              const item = document.createElement('p')
+              item.className = 'chief-meta'
+              item.textContent = `${entry.title} — ${entry.path}（${entry.empty ? '空工作区' : `${entry.sessionCount} 个历史会话`}）`
+              box.append(item)
+            }
+            if (typeof onCleanupWorkspaces === 'function') {
+              const actions = document.createElement('div')
+              actions.className = 'chief-workspace-actions'
+              const runCleanup = async scope => {
+                if (cleanupBusy) return
+                cleanupBusy = true
+                try { await onCleanupWorkspaces(scope) }
+                finally { cleanupBusy = false }
+              }
+              if (stale.some(entry => entry.empty)) {
+                const btn = document.createElement('button')
+                btn.type = 'button'
+                btn.disabled = cleanupBusy
+                btn.textContent = '清理空 Chief 工作区'
+                btn.onclick = () => { void runCleanup('empty') }
+                actions.append(btn)
+              }
+              if (stale.some(entry => !entry.empty)) {
+                const btn = document.createElement('button')
+                btn.type = 'button'
+                btn.disabled = cleanupBusy
+                btn.textContent = '移除旧 Chief 工作区登记（保留目录与日志）'
+                btn.onclick = () => { void runCleanup('stale') }
+                actions.append(btn)
+              }
+              box.append(actions)
+            }
+          }
+        }
+      }
       const signature = JSON.stringify(state.projects)
       if (signature === previous) return
       previous = signature

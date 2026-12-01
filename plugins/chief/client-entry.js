@@ -5,7 +5,6 @@ import { createElement, useEffect, useState, useRef } from 'react'
 export const inject = ['sessions', 'uiWorkspace', 'slots', 'layout']
 export function apply(ctx, config = {}) {
   const sidebar = createChiefSidebar(ctx, config)
-  const board = createBoard()
   let stopped = false, timer, revision, ready = false, navigation
   const status = document.createElement('div')
   status.setAttribute('role', 'status')
@@ -20,6 +19,20 @@ export function apply(ctx, config = {}) {
     if (!result.ok) throw new Error(result.error.message)
     return result.value
   }
+  const board = createBoard({
+    async onCleanupWorkspaces(scope) {
+      try {
+        const result = await call('cleanup-workspaces', { scope })
+        await ctx.sessions.refresh()
+        notify(result.removed.length
+          ? `已清理 ${result.removed.length} 个旧 Chief 工作区${result.backupPath ? `，备份：${result.backupPath}` : ''}`
+          : '没有需要清理的旧 Chief 工作区。')
+        await refresh()
+      } catch (error) {
+        board.error(`清理旧 Chief 工作区失败：${error.message}`)
+      }
+    },
+  })
   const open = async id => { await ctx.sessions.refresh(); if (!stopped) ctx.uiWorkspace.openSession(id) }
   // Use the native panel registry so pinning, collapsed sidebar and More all
   // behave like the built-in entries. This panel opens the bound conversation.

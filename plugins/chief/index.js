@@ -8,6 +8,7 @@ import { createActivity, createLifecycle, startPolling } from './lifecycle.js'
 import { createController } from './controller.js'
 import { readResult, readSessionEvents } from './history.js'
 import { restoreChiefPreset } from './chief-session.js'
+import { chiefWorkspaceTitle, reconcileChiefWorkspaces, cleanupStaleChiefWorkspaces } from './workspaces.js'
 
 export const name = 'independent-chief'
 export const inject = ['tools', 'agents', 'systemPrompt', 'sessionController', 'sessions', 'sessionTitle', 'workspaceRegistry', 'connection', 'agentPresets', 'subprocess']
@@ -30,16 +31,35 @@ export function apply(ctx, config = {}) {
     return { stdout: stdout.text }
   }
 
-  const directory = config.home ?? join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'independent-chief')
+  const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh')
+  const directory = config.home ?? join(dshHome, 'independent-chief')
   let controller
   let store
   let internalWorkspaceId
+  let workspaceStatus = { activeWorkspaceId: undefined, activeTitle: chiefWorkspaceTitle(directory), removed: [], stale: [], backupPath: null }
   let chiefSessionId = config.chiefSessionId
   let initialized = false
   let initError
   let activity
   let isStopped = () => true
   let binding
+  const projectRefs = state => ({
+    projectPaths: new Set((state?.projects ?? []).map(p => p.directory).filter(Boolean)),
+    projectSessionIds: new Set((state?.projects ?? []).map(p => p.sessionId).filter(Boolean)),
+  })
+  async function syncWorkspaces(state) {
+    const root = join(directory, 'workspace')
+    await mkdir(root, { recursive: true })
+    const activeWorkspace = await ctx.workspaceRegistry.resolveByPath(root).catch(() => undefined)
+    internalWorkspaceId = activeWorkspace?.id
+    const { projectPaths, projectSessionIds } = projectRefs(state)
+    try {
+      workspaceStatus = await reconcileChiefWorkspaces({ ctx, directory, activeWorkspaceId: internalWorkspaceId, dshHome, projectPaths, projectSessionIds })
+    } catch (error) {
+      console.error('[Chief] Workspace reconciliation failed:', error.message)
+      workspaceStatus = { activeWorkspaceId: internalWorkspaceId, activeTitle: chiefWorkspaceTitle(directory), removed: [], stale: [], backupPath: null, error: error.message }
+    }
+  }
   function ensureChiefSession() {
     binding ??= (async () => {
       const previous = store.state.chiefSessionId ?? config.chiefSessionId
@@ -53,7 +73,10 @@ export function apply(ctx, config = {}) {
 
       const root = join(directory, 'workspace')
       await mkdir(root, { recursive: true })
-      const workspace = await ctx.workspaceRegistry.resolveByPath(root) ?? await ctx.workspaceRegistry.create(root, 'Chief')
+      const title = chiefWorkspaceTitle(directory)
+      const workspace = await ctx.workspaceRegistry.resolveByPath(root) ?? await ctx.workspaceRegistry.create(root, title)
+      if (workspace.title !== title && typeof workspace.setTitle === 'function') await workspace.setTitle(title)
+      internalWorkspaceId = workspace.id
       const { sessionId } = await ctx.sessionController.create({ workspaceId: workspace.id, agentPreset: 'independent-chief' })
       const resolved = await ctx.sessionController.resolveAgent(sessionId)
       if (resolved.error) throw resolved.error
@@ -124,7 +147,7 @@ export function apply(ctx, config = {}) {
       })
       controller = activeController
       await ensureChiefSession()
-      internalWorkspaceId = (await ctx.workspaceRegistry.resolveByPath(join(directory, 'workspace')))?.id
+      await syncWorkspaces(opened.state)
       // Recovery can enqueue a Chief turn. Restrict its tools before that turn
       // can start; readiness gates tool execution, never the deny-all scope.
       for (const agent of ctx.agents.list()) installChiefTool(agent)
@@ -225,9 +248,17 @@ export function apply(ctx, config = {}) {
         return await activity.run(async () => {
           let value
           if (body.endpoint === 'open') {
-            value = { chiefSessionId: await ensureChiefSession(), sessionRecovery: store.state.sessionRecovery }
+            const sessionId = await ensureChiefSession()
+            await syncWorkspaces(store.state)
+            value = { chiefSessionId: sessionId, sessionRecovery: store.state.sessionRecovery, workspaceStatus }
           } else if (body.endpoint === 'state') value = store.state
-          else if (body.endpoint === 'board') value = { ...controller.list(), chiefSessionId: store.state.chiefSessionId, internalWorkspaceId, route: store.state.route, sessionRecovery: store.state.sessionRecovery }
+          else if (body.endpoint === 'board') value = { ...controller.list(), chiefSessionId: store.state.chiefSessionId, internalWorkspaceId, workspaceStatus, route: store.state.route, sessionRecovery: store.state.sessionRecovery }
+          else if (body.endpoint === 'cleanup-workspaces') {
+            const scope = body.payload?.scope ?? 'empty'
+            const { projectPaths, projectSessionIds } = projectRefs(store.state)
+            value = await cleanupStaleChiefWorkspaces({ ctx, directory, activeWorkspaceId: internalWorkspaceId, dshHome, projectPaths, projectSessionIds, scope })
+            workspaceStatus = { ...workspaceStatus, ...value, error: undefined }
+          }
           else if (body.endpoint === 'command') value = await controller.command(body.payload.line, body.payload.sessionId)
           else throw new Error('Unknown endpoint')
           return new Response(JSON.stringify({ok:true,value}), {headers:{'content-type':'application/json'}})

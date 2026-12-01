@@ -134,7 +134,7 @@ nav button:has(svg[data-chief-anchor]){display:none!important}
 }
 
 // board.js
-function createBoard() {
+function createBoard({ onCleanupWorkspaces } = {}) {
   const root = document.createElement("div");
   root.className = "chief-board";
   root.innerHTML = `<style>
@@ -148,8 +148,13 @@ function createBoard() {
 .chief-board p{margin:6px 0;white-space:pre-wrap;overflow-wrap:anywhere}.chief-board .chief-meta{opacity:.7;font-size:12px}.chief-board .chief-attention{border-left:3px solid #d29839;padding-left:10px}
 .chief-board details{margin-top:10px;font-size:12px}.chief-board summary{cursor:pointer;opacity:.7}
 .chief-board .chief-error{color:#c74a35}
-</style><section id="chief-project-board" aria-label="Chief \u9879\u76EE\u770B\u677F"><header><h2>\u9879\u76EE\u8FDB\u5EA6</h2></header><p class="chief-summary">\u6B63\u5728\u8BFB\u53D6\u9879\u76EE\u8BB0\u5F55\u2026</p><p class="chief-recovery" role="status"></p><p class="chief-error" role="status"></p><div class="chief-cards"></div></section>`;
+.chief-board .chief-workspaces{margin:12px 0;padding:12px;border:1px solid color-mix(in srgb,CanvasText 15%,transparent);border-radius:10px}
+.chief-board .chief-workspaces[hidden]{display:none}
+.chief-board .chief-workspace-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+</style><section id="chief-project-board" aria-label="Chief \u9879\u76EE\u770B\u677F"><header><h2>\u9879\u76EE\u8FDB\u5EA6</h2></header><p class="chief-summary">\u6B63\u5728\u8BFB\u53D6\u9879\u76EE\u8BB0\u5F55\u2026</p><p class="chief-recovery" role="status"></p><div class="chief-workspaces" hidden></div><p class="chief-error" role="status"></p><div class="chief-cards"></div></section>`;
   let previous;
+  let previousWorkspaceSignature;
+  let cleanupBusy = false;
   return {
     root,
     error(message) {
@@ -158,6 +163,76 @@ function createBoard() {
     render(state) {
       root.querySelector(".chief-error").textContent = state.memoryError ?? "";
       root.querySelector(".chief-recovery").textContent = state.sessionRecovery ? "\u4E0A\u6B21\u7684 Chief \u4F1A\u8BDD\u5DF2\u4E0D\u5B58\u5728\uFF0C\u5DF2\u65B0\u5EFA\u3002\u9879\u76EE\u8BB0\u5F55\u548C\u8BB0\u5FC6\u5DF2\u4FDD\u7559\u3002" : "";
+      const wsStatus = state.workspaceStatus;
+      const wsSignature = JSON.stringify({ wsStatus, cleanupBusy });
+      if (wsSignature !== previousWorkspaceSignature) {
+        previousWorkspaceSignature = wsSignature;
+        const box = root.querySelector(".chief-workspaces");
+        box.replaceChildren();
+        const stale = wsStatus?.stale ?? [];
+        const removed = wsStatus?.removed ?? [];
+        const hasInfo = stale.length > 0 || removed.length > 0 || Boolean(wsStatus?.error);
+        box.hidden = !hasInfo;
+        if (hasInfo) {
+          if (removed.length > 0) {
+            const note = document.createElement("p");
+            note.textContent = `\u5DF2\u6E05\u7406 ${removed.length} \u4E2A\u65E7/\u5931\u6548 Chief \u5DE5\u4F5C\u533A\u767B\u8BB0${wsStatus.backupPath ? `\uFF08\u6E05\u7406\u524D\u5DF2\u5907\u4EFD\uFF1A${wsStatus.backupPath}\uFF09` : ""}\u3002`;
+            box.append(note);
+          }
+          if (wsStatus?.error) {
+            const err = document.createElement("p");
+            err.className = "chief-error";
+            err.textContent = `\u5DE5\u4F5C\u533A\u6574\u7406\u672A\u5B8C\u6210\uFF1A${wsStatus.error}`;
+            box.append(err);
+          }
+          if (stale.length > 0) {
+            const heading = document.createElement("p");
+            heading.className = "chief-attention";
+            heading.textContent = `\u68C0\u6D4B\u5230 ${stale.length} \u4E2A\u5386\u53F2 Chief \u5DE5\u4F5C\u533A\uFF08\u5DF2\u6807\u8BB0\u4E3A\u65E7\uFF0C\u4E0D\u4F1A\u5199\u5165\u65B0\u4F1A\u8BDD\uFF09\uFF1A`;
+            box.append(heading);
+            for (const entry of stale) {
+              const item = document.createElement("p");
+              item.className = "chief-meta";
+              item.textContent = `${entry.title} \u2014 ${entry.path}\uFF08${entry.empty ? "\u7A7A\u5DE5\u4F5C\u533A" : `${entry.sessionCount} \u4E2A\u5386\u53F2\u4F1A\u8BDD`}\uFF09`;
+              box.append(item);
+            }
+            if (typeof onCleanupWorkspaces === "function") {
+              const actions = document.createElement("div");
+              actions.className = "chief-workspace-actions";
+              const runCleanup = async (scope) => {
+                if (cleanupBusy) return;
+                cleanupBusy = true;
+                try {
+                  await onCleanupWorkspaces(scope);
+                } finally {
+                  cleanupBusy = false;
+                }
+              };
+              if (stale.some((entry) => entry.empty)) {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.disabled = cleanupBusy;
+                btn.textContent = "\u6E05\u7406\u7A7A Chief \u5DE5\u4F5C\u533A";
+                btn.onclick = () => {
+                  void runCleanup("empty");
+                };
+                actions.append(btn);
+              }
+              if (stale.some((entry) => !entry.empty)) {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.disabled = cleanupBusy;
+                btn.textContent = "\u79FB\u9664\u65E7 Chief \u5DE5\u4F5C\u533A\u767B\u8BB0\uFF08\u4FDD\u7559\u76EE\u5F55\u4E0E\u65E5\u5FD7\uFF09";
+                btn.onclick = () => {
+                  void runCleanup("stale");
+                };
+                actions.append(btn);
+              }
+              box.append(actions);
+            }
+          }
+        }
+      }
       const signature = JSON.stringify(state.projects);
       if (signature === previous) return;
       previous = signature;
@@ -202,7 +277,6 @@ var import_react = require("react");
 var inject = ["sessions", "uiWorkspace", "slots", "layout"];
 function apply(ctx, config = {}) {
   const sidebar = createChiefSidebar(ctx, config);
-  const board = createBoard();
   let stopped = false, timer, revision, ready = false, navigation;
   const status = document.createElement("div");
   status.setAttribute("role", "status");
@@ -230,6 +304,18 @@ function apply(ctx, config = {}) {
     if (!result.ok) throw new Error(result.error.message);
     return result.value;
   };
+  const board = createBoard({
+    async onCleanupWorkspaces(scope) {
+      try {
+        const result = await call("cleanup-workspaces", { scope });
+        await ctx.sessions.refresh();
+        notify(result.removed.length ? `\u5DF2\u6E05\u7406 ${result.removed.length} \u4E2A\u65E7 Chief \u5DE5\u4F5C\u533A${result.backupPath ? `\uFF0C\u5907\u4EFD\uFF1A${result.backupPath}` : ""}` : "\u6CA1\u6709\u9700\u8981\u6E05\u7406\u7684\u65E7 Chief \u5DE5\u4F5C\u533A\u3002");
+        await refresh();
+      } catch (error) {
+        board.error(`\u6E05\u7406\u65E7 Chief \u5DE5\u4F5C\u533A\u5931\u8D25\uFF1A${error.message}`);
+      }
+    }
+  });
   const open = async (id) => {
     await ctx.sessions.refresh();
     if (!stopped) ctx.uiWorkspace.openSession(id);
