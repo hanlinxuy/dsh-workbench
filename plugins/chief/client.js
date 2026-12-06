@@ -336,9 +336,15 @@ function apply(ctx, config = {}) {
       const payload = typeof request === "string" ? { scope: request } : request;
       try {
         const result = await call("cleanup-workspaces", payload);
-        board.cleanupError("");
         await ctx.sessions.refresh();
-        notify(result.removed.length ? `\u5DF2\u6E05\u7406 ${result.removed.length} \u4E2A\u65E7 Chief \u5DE5\u4F5C\u533A${result.backupPath ? `\uFF0C\u5907\u4EFD\uFF1A${result.backupPath}` : ""}` : "\u6CA1\u6709\u9700\u8981\u6E05\u7406\u7684\u65E7 Chief \u5DE5\u4F5C\u533A\u3002");
+        if (result.partialError) {
+          board.cleanupError(
+            `\u6E05\u7406\u90E8\u5206\u5931\u8D25\uFF08\u5DF2\u6E05\u7406 ${result.removed.length} \u4E2A${result.backupPath ? `\uFF0C\u6062\u590D\u5907\u4EFD\uFF1A${result.backupPath}` : ""}\uFF09\uFF1A${result.partialError}`
+          );
+        } else {
+          board.cleanupError("");
+          notify(result.removed.length ? `\u5DF2\u6E05\u7406 ${result.removed.length} \u4E2A\u65E7 Chief \u5DE5\u4F5C\u533A${result.backupPath ? `\uFF0C\u5907\u4EFD\uFF1A${result.backupPath}` : ""}` : "\u6CA1\u6709\u9700\u8981\u6E05\u7406\u7684\u65E7 Chief \u5DE5\u4F5C\u533A\u3002");
+        }
         await refresh();
       } catch (error) {
         board.cleanupError(`\u6E05\u7406\u65E7 Chief \u5DE5\u4F5C\u533A\u5931\u8D25\uFF1A${error.message}`);

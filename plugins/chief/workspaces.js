@@ -90,6 +90,7 @@ export async function recordKnownChiefWorkspaceIds(dshHome, ids) {
 export function classifyChiefWorkspace(workspace, {
   protectedWorkspaceIds = new Set(),
   knownWorkspaceIds = new Set(),
+  previousHomes = [],
   dshHome,
   projectPaths = new Set(),
   projectSessionIds = new Set(),
@@ -100,11 +101,17 @@ export function classifyChiefWorkspace(workspace, {
   if (normalizedProjects.has(normalizePath(workspace.path))) return null
   if (Array.isArray(workspace.sessionIds) && workspace.sessionIds.some(id => projectSessionIds.has(id))) return null
   if (knownWorkspaceIds.has(workspace.id)) return 'confirmed'
+  const previousWorkspacePaths = new Set(
+    [...previousHomes]
+      .filter(home => typeof home === 'string' && home.trim().length > 0)
+      .map(home => normalizePath(join(resolveDshHomePath(home), 'workspace'))),
+  )
+  if (previousWorkspacePaths.has(normalizePath(workspace.path))) return 'confirmed'
   const segments = pathSegments(workspace.path)
   if (segments.at(-1)?.toLowerCase() !== 'workspace') return null
   if (!isChiefWorkspaceTitle(workspace.title)) return null
-  // Without an explicit Chief-owned workspace ID, only legacy Chief workspaces located
-  // under DSH_HOME are eligible; ordinary repositories elsewhere are never modified.
+  // Without an explicit Chief-owned workspace ID or configured previousHomes migration entry,
+  // only legacy Chief workspaces located under DSH_HOME are surfaced for review.
   return isInsideDirectory(workspace.path, dshHome) ? 'legacy' : null
 }
 
@@ -124,9 +131,25 @@ async function probeWorkspaceDirectory(workspace) {
   }
 }
 
-export async function backupWorkspaceRegistryFile(dshHome, now = () => new Date()) {
-  const resolvedHome = resolveDshHomePath(dshHome)
-  const source = join(resolvedHome, 'storages', 'workspace.json')
+function resolveStorageRoot(ctx, dshHome, storageRoot) {
+  if (typeof storageRoot === 'string' && storageRoot.trim().length > 0) {
+    return resolveDshHomePath(storageRoot)
+  }
+  const hostRoot = ctx?.get?.('storage')?.root ?? ctx?.storage?.root
+  if (typeof hostRoot === 'string' && hostRoot.trim().length > 0) {
+    return resolveDshHomePath(hostRoot)
+  }
+  return join(resolveDshHomePath(dshHome), 'storages')
+}
+
+export async function backupWorkspaceRegistryFile(
+  dshHome,
+  now = () => new Date(),
+  { storageRoot, expectedWorkspaceIds = [] } = {},
+) {
+  const source = typeof storageRoot === 'string' && storageRoot.trim().length > 0
+    ? join(resolveDshHomePath(storageRoot), 'workspace.json')
+    : join(resolveDshHomePath(dshHome), 'storages', 'workspace.json')
   let info
   try {
     info = await stat(source)
@@ -138,6 +161,20 @@ export async function backupWorkspaceRegistryFile(dshHome, now = () => new Date(
   }
   if (!info.isFile()) {
     throw new Error(`Cannot back up workspace registry before cleanup: ${source} is not a regular file`)
+  }
+  if (expectedWorkspaceIds.length > 0) {
+    let parsed
+    try {
+      parsed = JSON.parse(await readFile(source, 'utf8'))
+    } catch (error) {
+      throw new Error(`Cannot verify workspace registry backup at ${source}: invalid JSON (${error?.message ?? String(error)})`)
+    }
+    const tableIds = new Set(Object.keys(parsed?.tables?.workspaces ?? {}))
+    const globalIds = new Set(Array.isArray(parsed?.global?.workspaceIds) ? parsed.global.workspaceIds : [])
+    const missing = expectedWorkspaceIds.filter(id => !tableIds.has(id) && !globalIds.has(id))
+    if (missing.length > 0) {
+      throw new Error(`Cannot verify workspace registry backup at ${source}: live target workspace(s) [${missing.join(', ')}] not found (host storage-json.root may differ)`)
+    }
   }
   const stamp = now().toISOString().replace(/[:.]/g, '-')
   const primary = `${source}.chief-backup-${stamp}.bak`
@@ -177,6 +214,8 @@ export async function reconcileChiefWorkspaces({
   activeWorkspaceId,
   protectedWorkspaceIds = new Set(),
   knownWorkspaceIds = new Set(),
+  previousHomes = [],
+  storageRoot,
   dshHome,
   projectPaths = new Set(),
   projectSessionIds = new Set(),
@@ -189,9 +228,11 @@ export async function reconcileChiefWorkspaces({
     return { activeWorkspaceId, activeTitle, removed: [], stale: [], unreadable: [], backupPath: null }
   }
   const resolvedHome = resolveDshHomePath(dshHome)
+  const resolvedStorageRoot = resolveStorageRoot(ctx, resolvedHome, storageRoot)
   const classifyOpts = {
     protectedWorkspaceIds: protectedIds,
     knownWorkspaceIds,
+    previousHomes,
     dshHome: resolvedHome,
     projectPaths,
     projectSessionIds,
@@ -214,7 +255,7 @@ export async function reconcileChiefWorkspaces({
     const probe = await probeWorkspaceDirectory(ws)
     if (probe.state === 'missing') {
       // Only auto-remove missing directories when Chief ownership is confirmed via recorded
-      // workspace IDs; heuristic legacy matches are surfaced for explicit user review.
+      // workspace IDs or explicit previousHomes; heuristic legacy matches stay for review.
       if (ownership === 'confirmed') {
         missingConfirmed.push(ws)
       } else {
@@ -226,14 +267,23 @@ export async function reconcileChiefWorkspaces({
       unreadable.push({ id: ws.id, path: ws.path, title: ws.title, error: probe.error })
       continue
     }
-    const staleTitle = staleChiefWorkspaceTitle(ws.path)
-    if (ws.title !== staleTitle && typeof ws.setTitle === 'function') await ws.setTitle(staleTitle)
-    stale.push(summarizeStale(ws, staleTitle, { confirmed: ownership === 'confirmed', missingDir: false }))
+    // Only auto-rename confirmed Chief workspaces; unconfirmed heuristic matches keep their
+    // persisted title untouched until the user inspects them on the board.
+    if (ownership === 'confirmed') {
+      const staleTitle = staleChiefWorkspaceTitle(ws.path)
+      if (ws.title !== staleTitle && typeof ws.setTitle === 'function') await ws.setTitle(staleTitle)
+      stale.push(summarizeStale(ws, staleTitle, { confirmed: true, missingDir: false }))
+    } else {
+      stale.push(summarizeStale(ws, ws.title, { confirmed: false, missingDir: false }))
+    }
   }
   const removed = []
   let backupPath = null
   if (missingConfirmed.length > 0 && typeof ctx.workspaceRegistry.delete === 'function') {
-    backupPath = await backupWorkspaceRegistryFile(resolvedHome, now)
+    backupPath = await backupWorkspaceRegistryFile(resolvedHome, now, {
+      storageRoot: resolvedStorageRoot,
+      expectedWorkspaceIds: missingConfirmed.map(ws => ws.id),
+    })
     for (const ws of missingConfirmed) {
       const snapshot = { id: ws.id, path: ws.path, title: ws.title, reason: 'missing-dir' }
       if (await ctx.workspaceRegistry.delete(snapshot.id)) {
@@ -259,6 +309,8 @@ export async function cleanupStaleChiefWorkspaces({
   activeWorkspaceId,
   protectedWorkspaceIds = new Set(),
   knownWorkspaceIds = new Set(),
+  previousHomes = [],
+  storageRoot,
   dshHome,
   projectPaths = new Set(),
   projectSessionIds = new Set(),
@@ -269,6 +321,9 @@ export async function cleanupStaleChiefWorkspaces({
   if (scope !== 'empty' && scope !== 'stale' && scope !== 'missing') {
     throw new Error('Invalid cleanup scope; expected empty, missing, or stale')
   }
+  if (targetIds !== undefined && (!Array.isArray(targetIds) || !targetIds.every(id => typeof id === 'string' && id.trim().length > 0))) {
+    throw new Error('Invalid targetIds; expected an array of non-empty workspace ID strings')
+  }
   if (typeof ctx.workspaceRegistry?.list !== 'function' || typeof ctx.workspaceRegistry?.delete !== 'function') {
     throw new Error('Workspace registry cleanup is unavailable in this host')
   }
@@ -276,10 +331,12 @@ export async function cleanupStaleChiefWorkspaces({
   const protectedIds = new Set(protectedWorkspaceIds)
   if (activeWorkspaceId) protectedIds.add(activeWorkspaceId)
   const resolvedHome = resolveDshHomePath(dshHome)
+  const resolvedStorageRoot = resolveStorageRoot(ctx, resolvedHome, storageRoot)
   const allowedIds = targetIds !== undefined ? new Set(targetIds) : null
   const classifyOpts = {
     protectedWorkspaceIds: protectedIds,
     knownWorkspaceIds,
+    previousHomes,
     dshHome: resolvedHome,
     projectPaths,
     projectSessionIds,
@@ -325,13 +382,21 @@ export async function cleanupStaleChiefWorkspaces({
     const error = formatUnreadableError(unreadable)
     return { activeWorkspaceId, activeTitle, removed: [], stale: kept, unreadable, backupPath: null, ...(error ? { error } : {}) }
   }
-  const backupPath = await backupWorkspaceRegistryFile(resolvedHome, now)
+  const backupPath = await backupWorkspaceRegistryFile(resolvedHome, now, {
+    storageRoot: resolvedStorageRoot,
+    expectedWorkspaceIds: targets.map(({ ws }) => ws.id),
+  })
   const removed = []
-  for (const { ws, reason } of targets) {
-    const snapshot = { id: ws.id, path: ws.path, title: ws.title, reason }
-    if (await ctx.workspaceRegistry.delete(snapshot.id)) {
-      removed.push(snapshot)
+  let partialError
+  try {
+    for (const { ws, reason } of targets) {
+      const snapshot = { id: ws.id, path: ws.path, title: ws.title, reason }
+      if (await ctx.workspaceRegistry.delete(snapshot.id)) {
+        removed.push(snapshot)
+      }
     }
+  } catch (error) {
+    partialError = error?.message ?? String(error)
   }
   const remainingStale = []
   const remainingUnreadable = []
@@ -348,7 +413,8 @@ export async function cleanupStaleChiefWorkspaces({
       }))
     }
   }
-  const error = formatUnreadableError(remainingUnreadable)
+  const unreadableError = formatUnreadableError(remainingUnreadable)
+  const combinedError = [partialError ? `Partial cleanup failure: ${partialError}` : undefined, unreadableError].filter(Boolean).join('; ') || undefined
   return {
     activeWorkspaceId,
     activeTitle,
@@ -356,6 +422,7 @@ export async function cleanupStaleChiefWorkspaces({
     stale: remainingStale,
     unreadable: remainingUnreadable,
     backupPath,
-    ...(error ? { error } : {}),
+    ...(partialError ? { partialError } : {}),
+    ...(combinedError ? { error: combinedError } : {}),
   }
 }

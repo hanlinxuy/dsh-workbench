@@ -286,6 +286,14 @@ test('switching Chief home distinguishes titles, cleans missing workspaces, and 
     assert.deepEqual(opened.workspaceStatus.removed.map(w => w.id), ['ws-a'])
     assert.equal(opened.workspaceStatus.backupPath, board.workspaceStatus.backupPath)
 
+    // Invalid targetIds (non-array) and stale without targetIds must be rejected at HTTP boundary.
+    const invalidTargets = await mock.request('cleanup-workspaces', { scope: 'stale', targetIds: 'ws-b' })
+    assert.equal(invalidTargets.ok, false)
+    assert.match(invalidTargets.error.message, /Invalid targetIds/)
+    const missingTargets = await mock.request('cleanup-workspaces', { scope: 'stale' })
+    assert.equal(missingTargets.ok, false)
+    assert.match(missingTargets.error.message, /targetIds array is required/)
+
     const cleaned = (await mock.request('cleanup-workspaces', { scope: 'empty', targetIds: ['ws-b'] })).value
     assert.deepEqual(cleaned.removed.map(w => w.id), ['ws-b'])
     assert.deepEqual(cleaned.stale, [])

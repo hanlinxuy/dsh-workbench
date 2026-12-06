@@ -40,6 +40,8 @@ export function apply(ctx, config = {}) {
 
   const dshHome = resolveDshHomePath(process.env.DSH_HOME, homedir())
   const directory = config.home ?? join(dshHome, 'independent-chief')
+  const previousHomes = Array.isArray(config.previousHomes) ? config.previousHomes : []
+  const storageRoot = typeof config.storageRoot === 'string' ? config.storageRoot : undefined
   let controller
   let store
   let internalWorkspaceId
@@ -96,7 +98,7 @@ export function apply(ctx, config = {}) {
     try {
       const report = await reconcileChiefWorkspaces({
         ctx, directory, activeWorkspaceId: internalWorkspaceId,
-        protectedWorkspaceIds, knownWorkspaceIds, dshHome, projectPaths, projectSessionIds,
+        protectedWorkspaceIds, knownWorkspaceIds, previousHomes, storageRoot, dshHome, projectPaths, projectSessionIds,
       })
       if (report.removed.length > 0) {
         lastCleanup = { removed: report.removed, backupPath: report.backupPath }
@@ -320,13 +322,19 @@ export function apply(ctx, config = {}) {
           else if (body.endpoint === 'board') value = { ...controller.list(), chiefSessionId: store.state.chiefSessionId, internalWorkspaceId, workspaceStatus, route: store.state.route, sessionRecovery: store.state.sessionRecovery }
           else if (body.endpoint === 'cleanup-workspaces') {
             const scope = body.payload?.scope ?? 'empty'
-            const targetIds = Array.isArray(body.payload?.targetIds) ? body.payload.targetIds : undefined
+            const rawTargetIds = body.payload?.targetIds
+            if (rawTargetIds !== undefined && (!Array.isArray(rawTargetIds) || !rawTargetIds.every(id => typeof id === 'string' && id.trim().length > 0))) {
+              throw new Error('Invalid targetIds; expected an array of non-empty workspace ID strings')
+            }
+            if (scope === 'stale' && rawTargetIds === undefined) {
+              throw new Error('targetIds array is required for stale workspace cleanup')
+            }
             const { projectPaths, projectSessionIds } = projectRefs(store.state)
             const protectedWorkspaceIds = protectedWorkspaceIdsFor(store.state)
             const knownWorkspaceIds = await knownWorkspaceIdsFor(store.state)
             value = await cleanupStaleChiefWorkspaces({
               ctx, directory, activeWorkspaceId: internalWorkspaceId,
-              protectedWorkspaceIds, knownWorkspaceIds, dshHome, projectPaths, projectSessionIds, scope, targetIds,
+              protectedWorkspaceIds, knownWorkspaceIds, previousHomes, storageRoot, dshHome, projectPaths, projectSessionIds, scope, targetIds: rawTargetIds,
             })
             if (value.removed.length > 0) {
               lastCleanup = { removed: value.removed, backupPath: value.backupPath }

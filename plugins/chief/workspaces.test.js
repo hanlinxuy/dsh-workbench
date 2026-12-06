@@ -527,3 +527,140 @@ test('board cleanupError survives polling renders and cleanup buttons send displ
     globalThis.document = oldDoc
   }
 })
+
+test('backup verification refuses cleanup when workspace.json does not match live target IDs, and honors custom storageRoot', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'chief-ws-storage-'))
+  try {
+    const defaultStorages = join(root, 'storages')
+    const customStorages = join(root, 'custom-storage')
+    await mkdir(defaultStorages, { recursive: true })
+    await mkdir(customStorages, { recursive: true })
+    const homeActive = join(root, 'chief-active')
+    const homeOld = join(root, 'chief-old')
+    await mkdir(join(homeActive, 'workspace'), { recursive: true })
+    await mkdir(join(homeOld, 'workspace'), { recursive: true })
+
+    // Default storages/workspace.json has stale unrelated content (does not contain ws-old).
+    await writeFile(join(defaultStorages, 'workspace.json'), JSON.stringify({
+      global: { workspaceIds: ['ws-unrelated'] },
+      tables: { workspaces: { 'ws-unrelated': { path: '/elsewhere', title: 'Other', sessionIds: [] } } },
+    }, null, 2))
+
+    // Live registry actually persists to customStorages/workspace.json.
+    const backed = createJsonBackedRegistry(join(customStorages, 'workspace.json'), {
+      global: { workspaceIds: ['ws-active', 'ws-old'] },
+      tables: {
+        workspaces: {
+          'ws-active': { path: join(homeActive, 'workspace'), title: 'Chief (chief-active)', sessionIds: ['s1'] },
+          'ws-old': { path: join(homeOld, 'workspace'), title: 'Chief (chief-old · 旧)', sessionIds: [] },
+        },
+      },
+    })
+    await backed.init()
+
+    // Without custom storageRoot, backup verification sees ws-old is missing from default workspace.json and aborts.
+    await assert.rejects(
+      cleanupStaleChiefWorkspaces({
+        ctx: { workspaceRegistry: backed.registry },
+        directory: homeActive,
+        activeWorkspaceId: 'ws-active',
+        knownWorkspaceIds: new Set(['ws-active', 'ws-old']),
+        dshHome: root,
+        scope: 'empty',
+        targetIds: ['ws-old'],
+      }),
+      /live target workspace\(s\) \[ws-old\] not found/,
+    )
+    assert.deepEqual((await backed.readPersisted()).global.workspaceIds, ['ws-active', 'ws-old'])
+
+    // When host exposes storage.root, backup targets customStorages/workspace.json and succeeds.
+    const cleaned = await cleanupStaleChiefWorkspaces({
+      ctx: { workspaceRegistry: backed.registry, storage: { root: customStorages } },
+      directory: homeActive,
+      activeWorkspaceId: 'ws-active',
+      knownWorkspaceIds: new Set(['ws-active', 'ws-old']),
+      dshHome: root,
+      scope: 'empty',
+      targetIds: ['ws-old'],
+    })
+    assert.deepEqual(cleaned.removed.map(r => r.id), ['ws-old'])
+    assert.ok(cleaned.backupPath?.startsWith(customStorages))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('unconfirmed legacy workspaces keep their persisted title untouched, previousHomes discovers pre-upgrade homes, and partial delete failures preserve removed + backupPath', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'chief-ws-partial-'))
+  const externalPrev = await mkdtemp(join(tmpdir(), 'chief-prev-external-'))
+  try {
+    const storagesDir = join(root, 'storages')
+    await mkdir(storagesDir, { recursive: true })
+    const storageFile = join(storagesDir, 'workspace.json')
+    const homeActive = join(root, 'chief-active')
+    const homeLegacy = join(root, 'maybe-ordinary')
+    const homeDelA = join(root, 'chief-del-a')
+    const homeDelB = join(root, 'chief-del-b')
+    await mkdir(join(homeActive, 'workspace'), { recursive: true })
+    await mkdir(join(homeLegacy, 'workspace'), { recursive: true })
+    await mkdir(join(externalPrev, 'workspace'), { recursive: true })
+    await mkdir(join(homeDelA, 'workspace'), { recursive: true })
+    await mkdir(join(homeDelB, 'workspace'), { recursive: true })
+
+    const backed = createJsonBackedRegistry(storageFile, {
+      global: { workspaceIds: ['ws-active', 'ws-legacy', 'ws-prev-ext', 'ws-del-a', 'ws-del-b'] },
+      tables: {
+        workspaces: {
+          'ws-active': { path: join(homeActive, 'workspace'), title: 'Chief (chief-active)', sessionIds: ['s1'] },
+          'ws-legacy': { path: join(homeLegacy, 'workspace'), title: 'Chief', sessionIds: ['s-user'] },
+          'ws-prev-ext': { path: join(externalPrev, 'workspace'), title: 'Chief', sessionIds: [] },
+          'ws-del-a': { path: join(homeDelA, 'workspace'), title: 'Chief (chief-del-a · 旧)', sessionIds: [] },
+          'ws-del-b': { path: join(homeDelB, 'workspace'), title: 'Chief (chief-del-b · 旧)', sessionIds: [] },
+        },
+      },
+    })
+    await backed.init()
+
+    const rec = await reconcileChiefWorkspaces({
+      ctx: { workspaceRegistry: backed.registry },
+      directory: homeActive,
+      activeWorkspaceId: 'ws-active',
+      knownWorkspaceIds: new Set(['ws-active', 'ws-del-a', 'ws-del-b']),
+      previousHomes: [externalPrev],
+      dshHome: root,
+    })
+    // Unconfirmed legacy workspace keeps original persisted title 'Chief' untouched.
+    const live = await backed.readPersisted()
+    assert.equal(live.tables.workspaces['ws-legacy'].title, 'Chief')
+    assert.equal(rec.stale.find(s => s.id === 'ws-legacy')?.confirmed, false)
+    // Pre-upgrade external home listed in previousHomes is discovered and confirmed.
+    assert.equal(rec.stale.find(s => s.id === 'ws-prev-ext')?.confirmed, true)
+    assert.match(live.tables.workspaces['ws-prev-ext'].title, /· 旧\)$/)
+
+    // Partial failure: first delete succeeds, second throws -> returns removed + backupPath + partialError.
+    const flakyRegistry = {
+      ...backed.registry,
+      async delete(id) {
+        if (id === 'ws-del-b') throw new Error('disk write failed')
+        return backed.registry.delete(id)
+      },
+    }
+    const partial = await cleanupStaleChiefWorkspaces({
+      ctx: { workspaceRegistry: flakyRegistry },
+      directory: homeActive,
+      activeWorkspaceId: 'ws-active',
+      knownWorkspaceIds: new Set(['ws-active', 'ws-del-a', 'ws-del-b']),
+      dshHome: root,
+      scope: 'empty',
+      targetIds: ['ws-del-a', 'ws-del-b'],
+    })
+    assert.deepEqual(partial.removed.map(r => r.id), ['ws-del-a'])
+    assert.ok(partial.backupPath)
+    assert.match(partial.partialError ?? '', /disk write failed/)
+    assert.ok(partial.stale.some(s => s.id === 'ws-del-b'))
+    assert.ok(!partial.stale.some(s => s.id === 'ws-del-a'))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+    await rm(externalPrev, { recursive: true, force: true })
+  }
+})
