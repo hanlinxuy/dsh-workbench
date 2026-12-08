@@ -11,7 +11,14 @@ DSH 0.2.3 自带的 CUA、Forge、browser-use、IM 与 Workbench 组件有功能
 | L0 | `pnpm test` / `pnpm check` | 通过 |
 | Loader | 在 `dsh-v0.2.3-alpha.4` 源码上运行 `dev/compat/check-dsh-loader.ts`（`evaluatePluginCompatibility`、`loadProfileDirectory`、`createRuntimeResolution`） | core 与 suite 均 PASS，无 skipped bundle、无 bundlePlugin 告警 |
 | 真机加载 | Windows，解包运行的 0.2.3-alpha.4 Desktop 自带 CLI，隔离 `DSH_HOME`，执行 `dsh plugin --profile headless add <suite.tgz>` | 安装成功并已登记为 bundle；Chief、Browser、Desktop、Git 均启用并激活；`workbench-settings` 依赖 `connection` / `sessionController`，在 headless 下保持 pending，属预期 |
-| L1 | 真实模型回合 | 待补：headless profile 无法复用 Desktop 的账号登录，需要 API key 或在 web profile 中登录 |
+| L1 | Windows x64，解包运行的 0.2.3-alpha.4 CLI，隔离 `DSH_HOME`，headless profile，`dsh-workbench-suite@0.2.12`，DeepSeek 官方 API key provider（`llm-deepseek-api-key`），执行一轮真实模型回合 | 通过：进程退出码 0，回合 `completed`（约 6s）。结构化 JSONL 事件中出现真实 `tool_call`（`call_00_NsVHhNRuSHWe4wmWugnI8261` → `workbench_desktop` `{"action":"version"}`）和 `tool_result`（completed：`{"ok":true,"command":"version","data":{"os":"windows","target":"x86_64","version":"1.2.0"}}`），证明固定版本的 Windows `agent-desktop` 二进制在 alpha.4 + pnpm 11 `allowBuilds` 下可正常工作 |
+
+### 未覆盖范围（C-2）
+
+上述 L1 只证明 headless profile 下的模型回合与 `workbench_desktop` 工具链路。以下内容未验证，不能视为已通过：
+
+- headless profile 不提供 Desktop/Web 服务（`connection`、`credentials`、`webServer`、`sessionController`）。依赖这些服务的 `independent-chief`（`chief_project`）、`workbench-settings`、`workbench-browser`、`x-memory` 需在 0.2.3 RC 发布后用 Desktop/Web profile 补测。
+- `workbench_git` 需要 PATH 上有 git；本次 Windows 主机未覆盖该工具。
 
 ## 通过 CLI 安装时的构建授权
 
