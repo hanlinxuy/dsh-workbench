@@ -1,28 +1,29 @@
 {
   "versions": {
-    "chief": "0.3.8",
+    "chief": "0.3.9",
     "browser": "0.1.6",
     "desktop": "0.1.4",
     "git": "0.2.8",
-    "provider-gateway": "0.1.5"
+    "provider-gateway": "0.1.6"
   },
   "commits": {
-    "chief": "e4fc839405baf1b5d1f869a803123e9b6b9f335e",
+    "chief": "19db372e67015341298b23260110788c0fe8a480",
     "browser": "3518bf525f0b9d5ebcf49c1e5caad4be258fb441",
     "desktop": "3518bf525f0b9d5ebcf49c1e5caad4be258fb441",
     "git": "3518bf525f0b9d5ebcf49c1e5caad4be258fb441",
-    "provider-gateway": "2158029f4c6fa51286cb5132f0b55140318c8e10"
+    "provider-gateway": "fc624f0f9d20d975e2f8935a1e30f4395bcabb75"
   },
   "sha256": {
-    "components/chief/package.json": "6fde1162870123442366bfd8dd1078c8ed79c3768ba37fe4a65697d8470b75e9",
-    "components/chief/index.js": "4b43707107c65562d9847081842f26f19e0a18e7a2386deeec7777ca1a836366",
+    "components/chief/package.json": "e388cbcd03ca49516774122b56344b24643495d4592cf3c831ea999789fd2f63",
+    "components/chief/index.js": "995d9b4a4e2307adadadc3aa996fedbb0410340a966efc317127a89f1e10f585",
     "components/chief/chief-session.js": "a121a8399be1e4a1fbedda47f6b950b4e02f41830d623e13f29ece32de6cf051",
     "components/chief/controller.js": "5354119420b6685c0e5e34f3087cc6d0539d5c0c4a61bc2f1112737c67c2c127",
     "components/chief/history.js": "6897edc6a7f43c23999531b5526ded273b64de43f8b05820309ac261a349ceb9",
     "components/chief/state.js": "57cab28ccf3f1a24a41adae5e68c8180c26df19a2009f5b8106cbf45c2d41f04",
     "components/chief/store.js": "1e7b89c9a954d1a8b870a60959480163fdea6339d695fc2026e3b6100e8ad53c",
     "components/chief/lifecycle.js": "aa5f1074aae0391235d18a74e653ea2de4ec95236f80c9d0cc3452e6d481a6d7",
-    "components/chief/client.js": "a75680482e1652c158b8b6bec28528ad2c5f4edc285d4785c2b8262de8607ea9",
+    "components/chief/workspaces.js": "ace85e860fa87d654020c5d9c02147785543f018ee97acfa8c5345b07a1196f7",
+    "components/chief/client.js": "32b311329dfbc24a9a86be2b2776561ad6942313cb58f6e62ae0b03757af9ec6",
     "components/chief/cordis.patch.yml": "9c85240fff752786e16a90d0d9a9c7a6e9a04054c0818c02bf12822da3818ca4",
     "components/chief/memory.js": "ad828c7a276c48a7f252ec12d138a52ea60a908d9d6e1a90d181577dd6eef87c",
     "components/chief/prompt.md": "16f7e1d62ea4442e6090c68f6f26df9ab553fd1db6a8e2cfa2094cc49ccb0bb3",
@@ -57,11 +58,11 @@
     "components/git/write-journal.js": "b2d190206aad345b1777e2ff48c0cc2c57f51f8ebd2f4ecbf7a8cc1562aeb0fc",
     "components/git/merge-authorization.js": "1fb6b8b2369f608be24af5a612ca564a44596570d5ea0d01329ee95b2c590cb5",
     "components/git/egress.js": "560ae6d3d07e9cae9097d7b91ba9f18eb160e40c596b657317352a98377c67a6",
-    "components/provider-gateway/package.json": "5f8e0ad567ab9bf9b27ea93b7929dffbdb957fcc11771eef0a48cf72517bc71a",
+    "components/provider-gateway/package.json": "f969e1c5ca4a69ded3ee3d7ed874c288fd4bc90986ba2019e9ea0418e1df8a3a",
     "components/provider-gateway/index.js": "810fce923a9c2e43e6eba5bb013e432bc7dfeb0c445140c7ed8034383031ff3a",
-    "components/provider-gateway/runtime.js": "5b9f1944e832977f4b3fe5cb98fb3c73bb3def4d12cfe21a2a19fd5a51e95f34",
+    "components/provider-gateway/runtime.js": "ed32159d6276ef6cb036ef2a3da0079e81e6454ca86f0080d189183a609efb1f",
     "components/provider-gateway/cordis.patch.yml": "422e68aa389746811c0b7cc16e9ca9d5c8fd32568830706b31a5b250425eb644",
-    "components/provider-gateway/README.md": "63d319dcdead3d214652baa40fd9b69496def589ac70ea25b1eedb759e108406",
+    "components/provider-gateway/README.md": "f55370024c5fbca3977baf764d17178fec6ae8886ea9d3ffed40eb2b23170a78",
     "components/provider-gateway/LICENSE": "4705f4d5cdffe68a173c233767273b24c5d1b8da45bd1b603fd69ae47378f2d9",
     "components/provider-gateway/scheduler.js": "3040849656fb5e548a75bfaebf033110e4524f4877b6b206f70c8384554fd799",
     "components/provider-gateway/pool.js": "16e785ca387ad4c568bbddb4ac641603f94971243bddc6339aad1e4df2531e34",
