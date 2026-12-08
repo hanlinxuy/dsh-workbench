@@ -1,14 +1,14 @@
 {
   "versions": {
     "chief": "0.3.9",
-    "browser": "0.1.6",
+    "browser": "0.1.7",
     "desktop": "0.1.4",
     "git": "0.2.8",
     "provider-gateway": "0.1.6"
   },
   "commits": {
     "chief": "19db372e67015341298b23260110788c0fe8a480",
-    "browser": "3518bf525f0b9d5ebcf49c1e5caad4be258fb441",
+    "browser": "cf72e518e8db9c3cf309980e3c9daa031e9e1e7a",
     "desktop": "3518bf525f0b9d5ebcf49c1e5caad4be258fb441",
     "git": "3518bf525f0b9d5ebcf49c1e5caad4be258fb441",
     "provider-gateway": "fc624f0f9d20d975e2f8935a1e30f4395bcabb75"
@@ -30,8 +30,8 @@
     "components/chief/preset.js": "1d9b60e388fd6e37b4dc5a751250c62172f4831947816260d441e608d025afa3",
     "components/chief/LICENSE": "4705f4d5cdffe68a173c233767273b24c5d1b8da45bd1b603fd69ae47378f2d9",
     "components/chief/suite.js": "79f0ea44c9ad49a7b53031280ff4a303dff5b02d5dfef3e9270ce51882b2f781",
-    "components/browser/package.json": "12979de135a3341cbd0e1a45bd4cbd9c89d6c74ee40bafcf79b17930541bd77c",
-    "components/browser/index.js": "7b45d98d96fc13b31db99c9b03937c62a387701e0907280c78d202d02b38679e",
+    "components/browser/package.json": "5371f09813f82a30112cc9e9888196a1e4d0c395374caffddae94eda9fd15e0b",
+    "components/browser/index.js": "a5bc752d9c34b5c2dc288689e90248e9ad96960d6970746a517c0f2d63201104",
     "components/browser/runtime.js": "627c804161232fca6de016d95e50817fae4f7850f534e8b264bf4303eefa4f5e",
     "components/browser/instructions.md": "8e106cd5b93fdf97be0406b971bf4b4fbb16f26b72f711190bf993f2f100f7c3",
     "components/browser/cordis.patch.yml": "e2a10a4747ca77a72b08c43c051a7c56f3685ee32580a24e1602fd39a681e15c",

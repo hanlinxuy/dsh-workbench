@@ -51,3 +51,24 @@ test('Windows retry uses native pnpm, failure remains visible and a missing pack
   assert.equal(calls,2);assert.equal(writes,0)
  }finally{Object.defineProperty(process,'platform',platform);Object.defineProperty(process,'arch',arch);await rm(profile,{recursive:true,force:true})}
 })
+
+test('settings status and budget section work on a DSH 0.2.3 host exposing only tools.getAll()',async()=>{
+ const profile=await mkdtemp(join(tmpdir(),'wb-settings-023-'))
+ try{
+  await writeFile(join(profile,'package.json'),JSON.stringify({dependencies:{},dsh:{profile:{bundles:['dsh-workbench-core']}}}))
+  await writeFile(join(profile,'cordis.patch.yml'),'[]\n')
+  let route,section;const scopes=[]
+  const tools={getAll:scope=>{scopes.push(scope);return [{name:'third_party',description:'abc'}]}}
+  await apply({provide(){},inject(){},tools,systemPrompt:{section(s){section=s}},credentials:{},
+   configEditor:{documentPath:join(profile,'cordis.patch.yml'),configuration:()=>[]},
+   effect(fn){fn()},connection:{fetch:{register(r){if(r.path==='/api/workbench-settings')route=r}}},sessionController:{list:async()=>({items:[]})},get:()=>undefined})
+  const status=await (await route.fetch(new Request('http://localhost/api/workbench-settings',{method:'POST',body:JSON.stringify({action:'status'})}))).json()
+  assert.equal(status.ok,true,status.error?.message)
+  assert.equal(status.value.capabilities.total,3)
+  assert.deepEqual(status.value.capabilities.undeclared,['third_party'])
+  const agent={}
+  assert.equal(section.text({scope:agent,toolStep:{agent,declarations:[{name:'step_only',description:'12345'}]}}),'')
+  assert.equal(section.text({scope:agent}),'')
+  assert.deepEqual(scopes,[undefined,agent])
+ }finally{await rm(profile,{recursive:true,force:true})}
+})

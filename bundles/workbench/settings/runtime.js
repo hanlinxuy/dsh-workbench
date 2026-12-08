@@ -1,6 +1,6 @@
 import {readFile,writeFile,mkdir,rename,unlink} from 'node:fs/promises'
 import {createRequire} from 'node:module'
-import {createCapabilities} from './capabilities.js'
+import {createCapabilities,listTools} from './capabilities.js'
 import {configureTrust} from './tls.js'
 import {installOutput} from './output.js'
 import {createStorageRegistry} from './storage.js'
@@ -14,10 +14,10 @@ import { migrate } from '../cli/migrate.mjs'
 export const name = 'workbench-settings'
 export const inject = ['connection','configEditor','subprocess','sessionController','credentials','tools','spillStore','systemPrompt']
 export async function apply(ctx, config = {}) {
-  const capabilities=createCapabilities(config.capabilities,(scope,toolSet)=>ctx.tools.definitions(scope,toolSet))
+  const capabilities=createCapabilities(config.capabilities,(scope,step)=>listTools(ctx.tools,scope,step))
   ctx.provide('workbenchCapabilities',capabilities)
   for(const domain of ['credentials','storage','model-connections'])ctx.effect(()=>capabilities.register({domain,plugin:name}),`Workbench ${domain} ownership`)
-  ctx.effect(()=>ctx.systemPrompt.section({name:'workbench-tool-budget',order:990,interpolate:false,text:({scope,toolSet})=>{capabilities.check(scope,toolSet);return ''}}),'Workbench actual tool budget')
+  ctx.effect(()=>ctx.systemPrompt.section({name:'workbench-tool-budget',order:990,interpolate:false,text:({scope,toolSet,toolStep})=>{capabilities.check(scope,toolSet??toolStep);return ''}}),'Workbench actual tool budget')
   let trust=await configureTrust(config.tls)
   ctx.effect(()=>()=>trust.restore?.(),'Workbench native TLS trust')
   if(trust.configured)console.info(`Workbench TLS trust: ${JSON.stringify(trust.sources)}; certificates=${trust.certificates}`)
