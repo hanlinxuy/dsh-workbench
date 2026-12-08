@@ -5,6 +5,23 @@ import { pipeline } from 'node:stream/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 
 const listeners = new Map()
+const TIMEOUT_ERROR_CODES = new Set([
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'ETIMEDOUT',
+])
+
+function isTimeoutError(error) {
+  const seen = new Set()
+  let current = error
+  while (current && typeof current === 'object' && !seen.has(current)) {
+    seen.add(current)
+    if (current.name === 'TimeoutError' || TIMEOUT_ERROR_CODES.has(current.code)) return true
+    current = current.cause
+  }
+  return false
+}
 // Transport/auth are injected; this module never reads process.env or files.
 export function createGateway({ config, credentials, fetchImpl = fetch, now = Date.now, logger = {info(){},warn(){}}, login, pool, sleep = (ms,signal) => delay(ms,undefined,{signal}) }) {
   if (config.host !== undefined && config.host !== '127.0.0.1') throw Error('Gateway must listen on 127.0.0.1')
@@ -147,9 +164,61 @@ export function createGateway({ config, credentials, fetchImpl = fetch, now = Da
           if(req.socket.remoteAddress!=='127.0.0.1'){res.writeHead(403);return res.end()}
           const chunks=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>4*1024*1024){res.writeHead(413);return res.end()}chunks.push(chunk)}
           const response=await handle(new Request(`http://127.0.0.1:${config.port}${req.url}`,{method:req.method,headers:req.headers,...(['GET','HEAD'].includes(req.method)?{}:{body:Buffer.concat(chunks)})}),abort.signal)
-          res.writeHead(response.status,Object.fromEntries(response.headers));if(response.body)await pipeline(Readable.fromWeb(response.body),res,{signal:abort.signal});else res.end()
+          if (!response.body) { res.writeHead(response.status, Object.fromEntries(response.headers)); return res.end() }
+          const reader = response.body.getReader()
+          const cancelReader = () => { void reader.cancel().catch(() => {}) }
+          if (abort.signal.aborted) {
+            await reader.cancel().catch(() => {})
+            reader.releaseLock()
+            return
+          }
+          abort.signal.addEventListener('abort', cancelReader, { once: true })
+          let first
+          try {
+            first = await reader.read()
+          } catch (error) {
+            abort.signal.removeEventListener('abort', cancelReader)
+            reader.releaseLock()
+            throw error
+          }
+          if (abort.signal.aborted) {
+            abort.signal.removeEventListener('abort', cancelReader)
+            reader.releaseLock()
+            return
+          }
+          res.writeHead(response.status, Object.fromEntries(response.headers))
+          if (first.done) {
+            abort.signal.removeEventListener('abort', cancelReader)
+            reader.releaseLock()
+            return res.end()
+          }
+          async function* chunksFromFirst() {
+            try {
+              yield first.value
+              while (true) {
+                const next = await reader.read()
+                if (next.done) break
+                yield next.value
+              }
+            } finally {
+              abort.signal.removeEventListener('abort', cancelReader)
+              reader.releaseLock()
+            }
+          }
+          await pipeline(Readable.from(chunksFromFirst()), res, { signal: abort.signal })
         }
-        void serve().catch(()=>{if(abort.signal.aborted)logger.info({event:'cancelled'});if(!res.headersSent)res.writeHead(502,{'content-type':'application/json'});res.end(JSON.stringify({error:'Gateway request failed; inspect backend settings'}))})
+        void serve().catch(error => {
+          if (abort.signal.aborted) logger.info({ event: 'cancelled' })
+          if (res.destroyed || res.writableEnded) return
+          if (res.headersSent) {
+            res.destroy()
+            return
+          }
+          const timedOut = isTimeoutError(error)
+          const message = timedOut ? 'Gateway request timed out' : 'Gateway request failed; inspect backend settings'
+          res.writeHead(timedOut ? 504 : 502, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: message }))
+        })
       })
       await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(config.port,'127.0.0.1',resolve)}).catch(error=>{server=undefined;lastError=`Gateway port ${config.port}: ${error.code??'listen failed'}; this instance is not listening. Inspect the port owner with lsof -nP -iTCP:${config.port} (macOS/Linux) or Get-NetTCPConnection -LocalPort ${config.port} (PowerShell).`;throw Error(lastError)})
       lastError=undefined;listeners.set(config.port,{server,pid:process.pid,instanceId})

@@ -1,6 +1,6 @@
 {
   "name": "independent-chief",
-  "version": "0.3.8",
+  "version": "0.3.9",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -16,6 +16,7 @@
     "state.js",
     "store.js",
     "lifecycle.js",
+    "workspaces.js",
     "client.js",
     "cordis.patch.yml",
     "memory.js",

@@ -200,3 +200,214 @@ test('a Chief lookup error other than session/not-found leaves the binding intac
     assert.equal(JSON.parse(await readFile(join(dir, 'state.json'), 'utf8')).chiefSessionId, 'chief')
   } finally { await effect.dispose(); await rm(dir, { recursive: true, force: true }) }
 })
+
+test('switching Chief home distinguishes titles, cleans missing workspaces, and exposes reversible cleanup on board', async () => {
+  const dshRoot = await mkdtemp(join(tmpdir(), 'chief-home-switch-'))
+  const oldDshHome = process.env.DSH_HOME
+  process.env.DSH_HOME = dshRoot
+  const homeA = join(dshRoot, 'home-a')
+  const homeB = join(dshRoot, 'home-b')
+  const homeC = join(dshRoot, 'home-c')
+  const storages = join(dshRoot, 'storages')
+  const storageFile = join(storages, 'workspace.json')
+  const { mkdir } = await import('node:fs/promises')
+  await mkdir(storages, { recursive: true })
+  await mkdir(join(homeB, 'workspace'), { recursive: true })
+  await mkdir(homeC, { recursive: true })
+  const doc = {
+    global: { workspaceIds: ['ws-a', 'ws-b'] },
+    tables: {
+      workspaces: {
+        'ws-a': { path: join(homeA, 'workspace'), title: 'Chief', sessionIds: [] },
+        'ws-b': { path: join(homeB, 'workspace'), title: 'Chief', sessionIds: [] },
+      },
+    },
+  }
+  await writeFile(storageFile, JSON.stringify(doc, null, 2))
+  await writeFile(join(dshRoot, 'independent-chief-workspaces.json'), JSON.stringify({ ids: ['ws-a', 'ws-b'] }, null, 2))
+  const createdWorkspaces = []
+  const sessionWorkspaces = []
+  const makeEntity = id => ({
+    get id() { return id },
+    get path() { return doc.tables.workspaces[id].path },
+    get title() { return doc.tables.workspaces[id].title },
+    get sessionIds() { return doc.tables.workspaces[id].sessionIds },
+    async setTitle(next) { doc.tables.workspaces[id].title = next; await writeFile(storageFile, JSON.stringify(doc, null, 2)) },
+    async status() {
+      const { stat } = await import('node:fs/promises')
+      try { return (await stat(doc.tables.workspaces[id].path)).isDirectory() ? 'ok' : 'missing-dir' }
+      catch { return 'missing-dir' }
+    },
+  })
+  const mock = host()
+  mock.ctx.workspaceRegistry = {
+    list: () => doc.global.workspaceIds.map(makeEntity),
+    resolveByPath: async target => {
+      const id = doc.global.workspaceIds.find(entry => doc.tables.workspaces[entry].path === target)
+      return id ? makeEntity(id) : undefined
+    },
+    create: async (target, title) => {
+      const id = `ws-created-${createdWorkspaces.length + 1}`
+      createdWorkspaces.push({ id, target, title })
+      doc.tables.workspaces[id] = { path: target, title, sessionIds: [] }
+      doc.global.workspaceIds.unshift(id)
+      await writeFile(storageFile, JSON.stringify(doc, null, 2))
+      return makeEntity(id)
+    },
+    delete: async id => {
+      if (!doc.tables.workspaces[id]) return false
+      doc.global.workspaceIds = doc.global.workspaceIds.filter(entry => entry !== id)
+      delete doc.tables.workspaces[id]
+      await writeFile(storageFile, JSON.stringify(doc, null, 2))
+      return true
+    },
+  }
+  mock.ctx.sessionController.create = async spec => {
+    sessionWorkspaces.push(spec.workspaceId)
+    return { sessionId: 'chief-c' }
+  }
+  apply(mock.ctx, { home: homeC })
+  const effect = mock.effects.get('independent chief store')
+  try {
+    await eventually(async () => (await mock.request('state')).ok)
+    assert.equal(createdWorkspaces.length, 1)
+    assert.equal(createdWorkspaces[0].title, 'Chief (home-c)')
+    assert.deepEqual(sessionWorkspaces, ['ws-created-1'])
+    const board = (await mock.request('board')).value
+    assert.equal(board.internalWorkspaceId, 'ws-created-1')
+    assert.deepEqual(board.workspaceStatus.removed.map(w => w.id), ['ws-a'])
+    assert.ok(board.workspaceStatus.backupPath)
+    assert.equal(board.workspaceStatus.stale.length, 1)
+    assert.equal(board.workspaceStatus.stale[0].title, 'Chief (home-b · 旧)')
+    assert.deepEqual(doc.global.workspaceIds, ['ws-created-1', 'ws-b'])
+
+    // Calling 'open' after startup must preserve the previous cleanup record and backupPath.
+    const opened = (await mock.request('open')).value
+    assert.deepEqual(opened.workspaceStatus.removed.map(w => w.id), ['ws-a'])
+    assert.equal(opened.workspaceStatus.backupPath, board.workspaceStatus.backupPath)
+
+    // Invalid targetIds (non-array) and stale without targetIds must be rejected at HTTP boundary.
+    const invalidTargets = await mock.request('cleanup-workspaces', { scope: 'stale', targetIds: 'ws-b' })
+    assert.equal(invalidTargets.ok, false)
+    assert.match(invalidTargets.error.message, /Invalid targetIds/)
+    const missingTargets = await mock.request('cleanup-workspaces', { scope: 'stale' })
+    assert.equal(missingTargets.ok, false)
+    assert.match(missingTargets.error.message, /targetIds array is required/)
+
+    const cleaned = (await mock.request('cleanup-workspaces', { scope: 'empty', targetIds: ['ws-b'] })).value
+    assert.deepEqual(cleaned.removed.map(w => w.id), ['ws-b'])
+    assert.deepEqual(cleaned.stale, [])
+    assert.ok(cleaned.backupPath)
+    assert.deepEqual(doc.global.workspaceIds, ['ws-created-1'])
+    assert.deepEqual(Object.keys(doc.tables.workspaces), ['ws-created-1'])
+  } finally {
+    await effect.dispose()
+    if (oldDshHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = oldDshHome
+    await rm(dshRoot, { recursive: true, force: true })
+  }
+})
+
+test('confirmed Chief workspace ownership persists across custom config.home directories outside DSH_HOME', async () => {
+  const dshRoot = await mkdtemp(join(tmpdir(), 'chief-dsh-ledger-'))
+  const externalRoot = await mkdtemp(join(tmpdir(), 'chief-external-homes-'))
+  const oldDshHome = process.env.DSH_HOME
+  process.env.DSH_HOME = dshRoot
+  const customHomeA = join(externalRoot, 'custom-alpha')
+  const customHomeB = join(externalRoot, 'custom-beta')
+  const storages = join(dshRoot, 'storages')
+  const storageFile = join(storages, 'workspace.json')
+  const { mkdir } = await import('node:fs/promises')
+  await mkdir(storages, { recursive: true })
+  await mkdir(customHomeA, { recursive: true })
+  await mkdir(customHomeB, { recursive: true })
+
+  const doc = { global: { workspaceIds: [] }, tables: { workspaces: {} } }
+  await writeFile(storageFile, JSON.stringify(doc, null, 2))
+  let nextWsId = 1
+  let nextSessId = 1
+  const makeEntity = id => ({
+    get id() { return id },
+    get path() { return doc.tables.workspaces[id].path },
+    get title() { return doc.tables.workspaces[id].title },
+    get sessionIds() { return doc.tables.workspaces[id].sessionIds },
+    async setTitle(next) { doc.tables.workspaces[id].title = next; await writeFile(storageFile, JSON.stringify(doc, null, 2)) },
+  })
+  const makeRegistry = () => ({
+    list: () => doc.global.workspaceIds.map(makeEntity),
+    resolveByPath: async target => {
+      const id = doc.global.workspaceIds.find(entry => doc.tables.workspaces[entry].path === target)
+      return id ? makeEntity(id) : undefined
+    },
+    create: async (target, title) => {
+      const id = `ws-ext-${nextWsId++}`
+      doc.tables.workspaces[id] = { path: target, title, sessionIds: [] }
+      doc.global.workspaceIds.unshift(id)
+      await writeFile(storageFile, JSON.stringify(doc, null, 2))
+      return makeEntity(id)
+    },
+    delete: async id => {
+      if (!doc.tables.workspaces[id]) return false
+      doc.global.workspaceIds = doc.global.workspaceIds.filter(entry => entry !== id)
+      delete doc.tables.workspaces[id]
+      await writeFile(storageFile, JSON.stringify(doc, null, 2))
+      return true
+    },
+  })
+
+  const mock1 = host()
+  mock1.ctx.workspaceRegistry = makeRegistry()
+  mock1.ctx.sessionController.create = async ({ workspaceId }) => {
+    const sessionId = `chief-ext-${nextSessId++}`
+    doc.tables.workspaces[workspaceId].sessionIds.push(sessionId)
+    await writeFile(storageFile, JSON.stringify(doc, null, 2))
+    return { sessionId }
+  }
+  apply(mock1.ctx, { home: customHomeA })
+  const effect1 = mock1.effects.get('independent chief store')
+
+  let effect2
+  try {
+    await eventually(async () => (await mock1.request('state')).ok)
+    const board1 = (await mock1.request('board')).value
+    assert.equal(board1.internalWorkspaceId, 'ws-ext-1')
+    assert.equal(doc.tables.workspaces['ws-ext-1'].title, 'Chief (custom-alpha)')
+    await effect1.dispose()
+
+    // Switch to a completely different custom config.home outside DSH_HOME.
+    const mock2 = host()
+    mock2.ctx.workspaceRegistry = makeRegistry()
+    mock2.ctx.sessionController.create = async ({ workspaceId }) => {
+      const sessionId = `chief-ext-${nextSessId++}`
+      doc.tables.workspaces[workspaceId].sessionIds.push(sessionId)
+      await writeFile(storageFile, JSON.stringify(doc, null, 2))
+      return { sessionId }
+    }
+    apply(mock2.ctx, { home: customHomeB })
+    effect2 = mock2.effects.get('independent chief store')
+    await eventually(async () => (await mock2.request('state')).ok)
+
+    const board2 = (await mock2.request('board')).value
+    assert.equal(board2.internalWorkspaceId, 'ws-ext-2')
+    assert.equal(doc.tables.workspaces['ws-ext-2'].title, 'Chief (custom-beta)')
+    // The previous custom-home workspace outside DSH_HOME is recognized via the DSH_HOME ledger.
+    assert.equal(board2.workspaceStatus.stale.length, 1)
+    assert.equal(board2.workspaceStatus.stale[0].id, 'ws-ext-1')
+    assert.equal(board2.workspaceStatus.stale[0].title, 'Chief (custom-alpha · 旧)')
+    assert.equal(board2.workspaceStatus.stale[0].confirmed, true)
+
+    // Removing the old custom-home directory triggers confirmed auto-cleanup on next open.
+    await rm(customHomeA, { recursive: true, force: true })
+    const opened = (await mock2.request('open')).value
+    assert.deepEqual(opened.workspaceStatus.removed.map(w => w.id), ['ws-ext-1'])
+    assert.equal(opened.workspaceStatus.stale.length, 0)
+    assert.ok(opened.workspaceStatus.backupPath)
+  } finally {
+    await effect2?.dispose()
+    await effect1.dispose().catch(() => {})
+    if (oldDshHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = oldDshHome
+    await rm(dshRoot, { recursive: true, force: true })
+    await rm(externalRoot, { recursive: true, force: true })
+  }
+})

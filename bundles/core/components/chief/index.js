@@ -8,6 +8,14 @@ import { createActivity, createLifecycle, startPolling } from './lifecycle.js'
 import { createController } from './controller.js'
 import { readResult, readSessionEvents } from './history.js'
 import { restoreChiefPreset } from './chief-session.js'
+import {
+  chiefWorkspaceTitle,
+  reconcileChiefWorkspaces,
+  cleanupStaleChiefWorkspaces,
+  resolveDshHomePath,
+  readKnownChiefWorkspaceIds,
+  recordKnownChiefWorkspaceIds,
+} from './workspaces.js'
 
 export const name = 'independent-chief'
 export const inject = ['tools', 'agents', 'systemPrompt', 'sessionController', 'sessions', 'sessionTitle', 'workspaceRegistry', 'connection', 'agentPresets', 'subprocess']
@@ -30,16 +38,88 @@ export function apply(ctx, config = {}) {
     return { stdout: stdout.text }
   }
 
-  const directory = config.home ?? join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'independent-chief')
+  const dshHome = resolveDshHomePath(process.env.DSH_HOME, homedir())
+  const directory = config.home ?? join(dshHome, 'independent-chief')
+  const previousHomes = Array.isArray(config.previousHomes) ? config.previousHomes : []
+  const storageRoot = typeof config.storageRoot === 'string' ? config.storageRoot : undefined
   let controller
   let store
   let internalWorkspaceId
+  let lastCleanup = { removed: [], backupPath: null }
+  let workspaceStatus = { activeWorkspaceId: undefined, activeTitle: chiefWorkspaceTitle(directory), removed: [], stale: [], backupPath: null }
   let chiefSessionId = config.chiefSessionId
   let initialized = false
   let initError
   let activity
   let isStopped = () => true
   let binding
+  const projectRefs = state => ({
+    projectPaths: new Set((state?.projects ?? []).map(p => p.directory).filter(Boolean)),
+    projectSessionIds: new Set((state?.projects ?? []).map(p => p.sessionId).filter(Boolean)),
+  })
+  const protectedWorkspaceIdsFor = state => {
+    const ids = new Set()
+    if (internalWorkspaceId) ids.add(internalWorkspaceId)
+    const boundSession = state?.chiefSessionId ?? chiefSessionId
+    if (boundSession && typeof ctx.workspaceRegistry?.list === 'function') {
+      for (const ws of ctx.workspaceRegistry.list()) {
+        if (Array.isArray(ws.sessionIds) && ws.sessionIds.includes(boundSession)) ids.add(ws.id)
+      }
+    }
+    return ids
+  }
+  const knownWorkspaceIdsFor = async state => {
+    const ids = new Set(Array.isArray(state?.chiefWorkspaceIds) ? state.chiefWorkspaceIds : [])
+    for (const id of await readKnownChiefWorkspaceIds(dshHome)) ids.add(id)
+    return ids
+  }
+  const recordChiefWorkspaceId = async (state, id) => {
+    if (!id) return
+    const existing = Array.isArray(state.chiefWorkspaceIds) ? state.chiefWorkspaceIds : []
+    if (!existing.includes(id)) {
+      state.chiefWorkspaceIds = [...existing, id]
+      if (store) await store.save()
+    }
+    try {
+      await recordKnownChiefWorkspaceIds(dshHome, [id])
+    } catch (error) {
+      console.warn('[Chief] Unable to persist workspace ledger:', error.message)
+    }
+  }
+  async function syncWorkspaces(state) {
+    const root = join(directory, 'workspace')
+    await mkdir(root, { recursive: true })
+    const activeWorkspace = await ctx.workspaceRegistry.resolveByPath(root).catch(() => undefined)
+    internalWorkspaceId = activeWorkspace?.id
+    if (activeWorkspace?.id && store) await recordChiefWorkspaceId(state, activeWorkspace.id)
+    const protectedWorkspaceIds = protectedWorkspaceIdsFor(state)
+    const knownWorkspaceIds = await knownWorkspaceIdsFor(state)
+    const { projectPaths, projectSessionIds } = projectRefs(state)
+    try {
+      const report = await reconcileChiefWorkspaces({
+        ctx, directory, activeWorkspaceId: internalWorkspaceId,
+        protectedWorkspaceIds, knownWorkspaceIds, previousHomes, storageRoot, dshHome, projectPaths, projectSessionIds,
+      })
+      if (report.removed.length > 0) {
+        lastCleanup = { removed: report.removed, backupPath: report.backupPath }
+      }
+      workspaceStatus = {
+        ...report,
+        removed: report.removed.length > 0 ? report.removed : lastCleanup.removed,
+        backupPath: report.backupPath ?? lastCleanup.backupPath,
+      }
+    } catch (error) {
+      console.error('[Chief] Workspace reconciliation failed:', error.message)
+      workspaceStatus = {
+        activeWorkspaceId: internalWorkspaceId,
+        activeTitle: chiefWorkspaceTitle(directory),
+        removed: lastCleanup.removed,
+        stale: [],
+        backupPath: lastCleanup.backupPath,
+        error: error.message,
+      }
+    }
+  }
   function ensureChiefSession() {
     binding ??= (async () => {
       const previous = store.state.chiefSessionId ?? config.chiefSessionId
@@ -53,7 +133,10 @@ export function apply(ctx, config = {}) {
 
       const root = join(directory, 'workspace')
       await mkdir(root, { recursive: true })
-      const workspace = await ctx.workspaceRegistry.resolveByPath(root) ?? await ctx.workspaceRegistry.create(root, 'Chief')
+      const title = chiefWorkspaceTitle(directory)
+      const workspace = await ctx.workspaceRegistry.resolveByPath(root) ?? await ctx.workspaceRegistry.create(root, title)
+      if (workspace.title !== title && typeof workspace.setTitle === 'function') await workspace.setTitle(title)
+      internalWorkspaceId = workspace.id
       const { sessionId } = await ctx.sessionController.create({ workspaceId: workspace.id, agentPreset: 'independent-chief' })
       const resolved = await ctx.sessionController.resolveAgent(sessionId)
       if (resolved.error) throw resolved.error
@@ -61,11 +144,18 @@ export function apply(ctx, config = {}) {
       chiefSessionId = sessionId
       installChiefTool(resolved.agent)
       store.state.chiefSessionId = sessionId
+      const existingIds = Array.isArray(store.state.chiefWorkspaceIds) ? store.state.chiefWorkspaceIds : []
+      if (!existingIds.includes(workspace.id)) store.state.chiefWorkspaceIds = [...existingIds, workspace.id]
       if (previous) {
         store.state.sessionRecovery = { recoveredFrom: previous, recoveredAt: new Date().toISOString() }
         if (store.state.route?.sessionId === previous) store.state.route = { ...store.state.route, sessionId }
       }
       await store.save()
+      try {
+        await recordKnownChiefWorkspaceIds(dshHome, [workspace.id])
+      } catch (error) {
+        console.warn('[Chief] Unable to persist workspace ledger:', error.message)
+      }
       return sessionId
     })().finally(() => { binding = undefined })
     return binding
@@ -124,7 +214,7 @@ export function apply(ctx, config = {}) {
       })
       controller = activeController
       await ensureChiefSession()
-      internalWorkspaceId = (await ctx.workspaceRegistry.resolveByPath(join(directory, 'workspace')))?.id
+      await syncWorkspaces(opened.state)
       // Recovery can enqueue a Chief turn. Restrict its tools before that turn
       // can start; readiness gates tool execution, never the deny-all scope.
       for (const agent of ctx.agents.list()) installChiefTool(agent)
@@ -225,9 +315,38 @@ export function apply(ctx, config = {}) {
         return await activity.run(async () => {
           let value
           if (body.endpoint === 'open') {
-            value = { chiefSessionId: await ensureChiefSession(), sessionRecovery: store.state.sessionRecovery }
+            const sessionId = await ensureChiefSession()
+            await syncWorkspaces(store.state)
+            value = { chiefSessionId: sessionId, sessionRecovery: store.state.sessionRecovery, workspaceStatus }
           } else if (body.endpoint === 'state') value = store.state
-          else if (body.endpoint === 'board') value = { ...controller.list(), chiefSessionId: store.state.chiefSessionId, internalWorkspaceId, route: store.state.route, sessionRecovery: store.state.sessionRecovery }
+          else if (body.endpoint === 'board') value = { ...controller.list(), chiefSessionId: store.state.chiefSessionId, internalWorkspaceId, workspaceStatus, route: store.state.route, sessionRecovery: store.state.sessionRecovery }
+          else if (body.endpoint === 'cleanup-workspaces') {
+            const scope = body.payload?.scope ?? 'empty'
+            const rawTargetIds = body.payload?.targetIds
+            if (rawTargetIds !== undefined && (!Array.isArray(rawTargetIds) || !rawTargetIds.every(id => typeof id === 'string' && id.trim().length > 0))) {
+              throw new Error('Invalid targetIds; expected an array of non-empty workspace ID strings')
+            }
+            if (scope === 'stale' && rawTargetIds === undefined) {
+              throw new Error('targetIds array is required for stale workspace cleanup')
+            }
+            const { projectPaths, projectSessionIds } = projectRefs(store.state)
+            const protectedWorkspaceIds = protectedWorkspaceIdsFor(store.state)
+            const knownWorkspaceIds = await knownWorkspaceIdsFor(store.state)
+            value = await cleanupStaleChiefWorkspaces({
+              ctx, directory, activeWorkspaceId: internalWorkspaceId,
+              protectedWorkspaceIds, knownWorkspaceIds, previousHomes, storageRoot, dshHome, projectPaths, projectSessionIds, scope, targetIds: rawTargetIds,
+            })
+            if (value.removed.length > 0) {
+              lastCleanup = { removed: value.removed, backupPath: value.backupPath }
+            }
+            workspaceStatus = {
+              ...workspaceStatus,
+              ...value,
+              removed: value.removed.length > 0 ? value.removed : lastCleanup.removed,
+              backupPath: value.backupPath ?? lastCleanup.backupPath,
+              error: value.error,
+            }
+          }
           else if (body.endpoint === 'command') value = await controller.command(body.payload.line, body.payload.sessionId)
           else throw new Error('Unknown endpoint')
           return new Response(JSON.stringify({ok:true,value}), {headers:{'content-type':'application/json'}})

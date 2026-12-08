@@ -43,7 +43,7 @@ export async function useBundledPowerShell(editor,exec,executable) {
 // Only Workbench-owned paths may be replaced during upgrade/rollback.
 export async function reconcilePowerShell({editor,exec,platform=process.platform,arch=process.arch,enabled=true,executable,managed,saveManaged,hostPath='pwsh',release=false}) {
  if(platform!=='win32')return {status:'not-needed',message:'当前系统使用宿主原生 Shell，无需 PowerShell。'}
- const row=editor.configuration().find(({entry})=>entry.options.id==='shell'||/(?:^|\/)dsh-pwsh-(?:local|sandbox)$/.test(entry.options.name??''))
+ const row=editor?.configuration?.().find(({entry})=>entry.options.id==='shell'||/(?:^|\/)dsh-pwsh-(?:local|sandbox)$/.test(entry.options.name??''))
  if(!row)return {status:'unavailable',message:'宿主 Shell 尚未就绪，请重新检测。'}
  const configured=row.override?.pwshPath??row.inherited?.pwshPath
  const owned=!!managed&&configured===managed.path
