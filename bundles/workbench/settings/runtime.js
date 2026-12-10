@@ -1,6 +1,6 @@
 import {readFile,writeFile,mkdir,rename,unlink} from 'node:fs/promises'
 import {createRequire} from 'node:module'
-import {createCapabilities} from './capabilities.js'
+import {createCapabilities,listTools} from './capabilities.js'
 import {configureTrust} from './tls.js'
 import {installOutput} from './output.js'
 import {createStorageRegistry} from './storage.js'
@@ -14,10 +14,10 @@ import { migrate } from '../cli/migrate.mjs'
 export const name = 'workbench-settings'
 export const inject = ['connection','configEditor','subprocess','sessionController','credentials','tools','spillStore','systemPrompt']
 export async function apply(ctx, config = {}) {
-  const capabilities=createCapabilities(config.capabilities,(scope,toolSet)=>ctx.tools.definitions(scope,toolSet))
+  const capabilities=createCapabilities(config.capabilities,(scope,step)=>listTools(ctx.tools,scope,step))
   ctx.provide('workbenchCapabilities',capabilities)
   for(const domain of ['credentials','storage','model-connections'])ctx.effect(()=>capabilities.register({domain,plugin:name}),`Workbench ${domain} ownership`)
-  ctx.effect(()=>ctx.systemPrompt.section({name:'workbench-tool-budget',order:990,interpolate:false,text:({scope,toolSet})=>{capabilities.check(scope,toolSet);return ''}}),'Workbench actual tool budget')
+  ctx.effect(()=>ctx.systemPrompt.section({name:'workbench-tool-budget',order:990,interpolate:false,text:({scope,toolSet,toolStep})=>{capabilities.check(scope,toolSet??toolStep);return ''}}),'Workbench actual tool budget')
   let trust=await configureTrust(config.tls)
   ctx.effect(()=>()=>trust.restore?.(),'Workbench native TLS trust')
   if(trust.configured)console.info(`Workbench TLS trust: ${JSON.stringify(trust.sources)}; certificates=${trust.certificates}`)
@@ -81,18 +81,55 @@ export async function apply(ctx, config = {}) {
   const managedFile=join(profile,'.workbench-private','pwsh-managed.json')
   let automatic
   const bundlePath=async()=>await bundledPowerShell({enabled:config.bundledPwsh!==false,resolve:createRequire(join(profile,'package.json')).resolve})??await bundledPowerShell({enabled:config.bundledPwsh!==false})
-  const reconcile=async(release=false)=>{
-    if(process.platform==='win32'&&!ctx.get('shell'))return automatic={status:'waiting',message:'正在等待宿主 Shell 就绪，随后自动检测 PowerShell。'}
-    const managed=await readFile(managedFile,'utf8').then(JSON.parse,error=>{if(error.code==='ENOENT')return undefined;throw error})
-    automatic=await reconcilePowerShell({editor:ctx.configEditor,exec,enabled:config.autoPwsh!==false,executable:await bundlePath(),hostPath:ctx.get('shell')?.pwshPath,managed,release,saveManaged:async value=>{
-      if(value===undefined){await unlink(managedFile).catch(error=>{if(error.code!=='ENOENT')throw error});return}
-      await mkdir(dirname(managedFile),{recursive:true,mode:0o700})
-      await writeFile(managedFile+'.tmp',JSON.stringify(value),{mode:0o600});await rename(managedFile+'.tmp',managedFile)
-    }})
-    return automatic
+  // Shell writes are owned by Workbench only while this plugin is alive. The
+  // guard runs inside ConfigEditor's lock, so a disposed fork never writes.
+  const editor={configuration:()=>ctx.configEditor.configuration(),edit:(entry,change)=>ctx.configEditor.edit(entry,(current,inherited)=>{
+    if(lifetime.signal.aborted)throw Error('Workbench settings was disposed; Shell configuration left unchanged')
+    return change(current,inherited)
+  })}
+  const readManaged=()=>readFile(managedFile,'utf8').then(text=>{
+    // A damaged ownership record (e.g. left behind by an interrupted uninstall)
+    // never grants ownership; a configured path is then treated as user-managed.
+    try{return JSON.parse(text)}catch{console.warn(`Workbench ignored unreadable ${managedFile}`);return undefined}
+  },error=>{if(error.code==='ENOENT')return undefined;throw error})
+  let queue=Promise.resolve()
+  const reconcile=(release=false)=>{
+    const run=queue.then(async()=>{
+      if(process.platform==='win32'&&!ctx.get('shell'))return automatic={status:'waiting',message:'正在等待宿主 Shell 就绪，随后自动检测 PowerShell。'}
+      automatic=await reconcilePowerShell({editor,exec,enabled:config.autoPwsh!==false,executable:await bundlePath(),hostPath:ctx.get('shell')?.pwshPath,managed:await readManaged(),release,saveManaged:async value=>{
+        if(value===undefined){await unlink(managedFile).catch(error=>{if(error.code!=='ENOENT')throw error});return}
+        await mkdir(dirname(managedFile),{recursive:true,mode:0o700})
+        await writeFile(managedFile+'.tmp',JSON.stringify(value),{mode:0o600});await rename(managedFile+'.tmp',managedFile)
+      }})
+      return automatic
+    })
+    queue=run.catch(()=>{})
+    return run
   }
-  await reconcile()
-  ctx.inject?.(['shell'],async()=>{await reconcile()})
+  // Activation runs inside DSH's HMR transaction, tracked by AsyncLocalStorage;
+  // timers inherit that context, so ConfigEditor.edit() would throw "HMR
+  // transactions cannot be nested" even after apply() returns. The automatic
+  // reconcile therefore runs after activation, outside the transaction, and
+  // its edit queues behind it. Failures are status, never activation errors.
+  let timer,retryOnRequest=false
+  automatic={status:'pending',message:'正在后台检测 PowerShell…'}
+  const outside=fn=>{const scope=ctx.get('hmr')?.executing;return typeof scope?.exit==='function'?scope.exit(fn):fn()}
+  const deferred=()=>{
+    retryOnRequest=false
+    return reconcile().catch(error=>{
+      if(lifetime.signal.aborted)return
+      retryOnRequest=/HMR transactions cannot be nested/.test(error.message)
+      automatic={status:'failed',message:retryOnRequest?'PowerShell 自动接入需在插件启用完成后进行，打开本页时将自动重试。':`PowerShell 自动检测失败：${error.message}`}
+    })
+  }
+  const scheduleReconcile=()=>{
+    if(lifetime.signal.aborted)return
+    clearTimeout(timer)
+    outside(()=>{timer=setTimeout(()=>{timer=undefined;if(!lifetime.signal.aborted)void deferred()},0)})
+  }
+  ctx.effect(()=>()=>clearTimeout(timer),'Workbench deferred PowerShell reconcile')
+  scheduleReconcile()
+  ctx.inject?.(['shell'],()=>{scheduleReconcile()})
   const editSettings=async change=>{
     const row=ctx.configEditor.configuration().find(r=>r.entry.options.id==='workbench-settings')
     if(!row)throw Error('Workbench settings row unavailable')
@@ -103,7 +140,7 @@ export async function apply(ctx, config = {}) {
     try {
       const {action,domain,providedBy}=await request.json()
       if(!['status','migrate','install-pwsh','use-bundled-pwsh','enable-auto-pwsh','disable-auto-pwsh','release-pwsh','trust-system','set-provider'].includes(action))throw new Error('Unknown Workbench settings action')
-      if(action==='status')return Response.json({ok:true,value:await status()})
+      if(action==='status'){if(retryOnRequest)await deferred();return Response.json({ok:true,value:await status()})}
       if(busy)throw new Error('Workbench 正在处理另一个操作，请稍候。')
       if((await ctx.sessionController.list({})).items.some(session=>session.running))throw new Error('有任务正在运行。请等任务完成后再操作；配置尚未修改。')
       if(action==='set-provider'){

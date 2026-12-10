@@ -28,3 +28,13 @@ export function createCapabilities({owners={},budget=16000,mode='warn'}={},defin
  }
  return service
 }
+
+// Visible tool definitions across DSH hosts.
+// 0.2.2: ctx.tools.definitions(scope, toolSet).
+// 0.2.3: ctx.tools.getAll(scope); a model step's ToolStep.declarations is what that step admits.
+export function listTools(tools,scope,step){
+ if(typeof tools?.definitions==='function')return tools.definitions(scope,step)
+ if(Array.isArray(step?.declarations)&&(step.agent===undefined||step.agent===scope))return step.declarations
+ if(typeof tools?.getAll==='function')return tools.getAll(scope)
+ throw Error('ctx.tools exposes neither definitions() nor getAll(); unsupported DSH host')
+}

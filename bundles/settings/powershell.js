@@ -61,7 +61,8 @@ export async function reconcilePowerShell({editor,exec,platform=process.platform
  const match=probe?.exitCode===0?/^(7\.\d+\.\d+(?:[-+][\w.-]+)?)\|Core$/.exec(probe.stdout.trim()):null
  if(!match)return {status:'invalid',message:'随包运行时未通过 PowerShell 7 Core 验证，请安装/重试；未修改 Shell。'}
  if(owned&&configured===executable)return {status:'ready',executable,version:match[1],source:'workbench',message:`PowerShell ${match[1]} 已自动接入。`}
- await saveManaged({path:executable,previous:managed?managed.previous:row.override?.pwshPath})
+ // A stale record (path no longer configured) must not resurrect its old `previous`.
+ await saveManaged({path:executable,previous:owned?managed.previous:row.override?.pwshPath})
  await editor.edit(row.entry,current=>({...current,pwshPath:executable}))
  return {status:'ready',executable,version:match[1],source:'workbench',message:`PowerShell ${match[1]} 已接入当前 profile。宿主后续 Shell 调用使用此路径。`}
 }

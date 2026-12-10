@@ -53,7 +53,7 @@ export function apply(ctx, config = {}) {
           if(!route)throw Error('Unknown site route')
           return output(JSON.stringify(route),exec)
         }
-        const cards=await loadSiteCards(config.siteCardsDirectory,{tools:ctx.tools.definitions(exec.agent,exec.toolSet).map(t=>t.name),presets:config.enabledPresets??[]})
+        const cards=await loadSiteCards(config.siteCardsDirectory,{tools:listTools(ctx.tools,exec.agent,exec.toolSet??exec.toolStep).map(t=>t.name),presets:config.enabledPresets??[]})
         if(args.action==='site_list')return output(JSON.stringify(cards.map(({site,version,access,actions})=>({site,version,access,actions}))),exec)
         const card=cards.find(c=>c.site===args.site)
         if(!card)throw Error('Site card missing or its capability preset is disabled')
@@ -65,4 +65,12 @@ export function apply(ctx, config = {}) {
    }),{when:()=>ownership?.allows('browser',name)??true})
   }
   ctx.effect(() => ctx.systemPrompt.section({ name: 'workbench-browser', order: 400, interpolate: false, text:()=>ownership&&!ownership.allows('browser',name)?'':instructions }), 'Browser usage')
+}
+
+// DSH 0.2.2 exposes ctx.tools.definitions(scope, toolSet); 0.2.3 replaced it with getAll(scope) and ToolStep.declarations.
+export function listTools(tools,scope,step){
+  if(typeof tools?.definitions==='function')return tools.definitions(scope,step)
+  if(Array.isArray(step?.declarations)&&(step.agent===undefined||step.agent===scope))return step.declarations
+  if(typeof tools?.getAll==='function')return tools.getAll(scope)
+  throw Error('ctx.tools exposes neither definitions() nor getAll(); unsupported DSH host')
 }

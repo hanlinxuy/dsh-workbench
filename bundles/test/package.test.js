@@ -28,7 +28,7 @@ for (const kind of ['core', 'workbench']) test(`${kind}: release provenance and 
   assert.ok(!patch.includes('dsh-ops'))
   assert.doesNotMatch(await read('settings/runtime.js'), /(?:from|import\()\s*['"]dsh-ops(?:\/|['"])/)
   assert.equal(pkg.optionalDependencies['@dsh-ops/pwsh-win32-x64'],'0.2.1')
-  assert.equal(pkg.peerDependencies['@deepseek-ai/dsh'], '>=0.2.2-rc.1 <0.2.3-0')
+  assert.equal(pkg.peerDependencies['@deepseek-ai/dsh'], '>=0.2.2-rc.1 <0.2.4-0')
   const provenance = JSON.parse(await read('provenance.json'))
   for(const [name,version] of Object.entries(provenance.versions)) assert.equal(JSON.parse(await read(`components/${name}/package.json`)).version,version)
   for (const [file, hash] of Object.entries(provenance.sha256)) assert.equal(createHash('sha256').update(await readFile(new URL(file, root))).digest('hex'), hash, file)

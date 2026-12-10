@@ -22,7 +22,7 @@ export async function apply(ctx,config){
    for await(const chunk of req){size+=chunk.length;if(size>1048576)throw Error('Probe request too large');chunks.push(chunk)}
    const body=JSON.parse(Buffer.concat(chunks).toString())
    let value
-   if(body.action==='status')value={node:process.version,pid:process.pid,home,profile,tools:ctx.tools.definitions().map(t=>({name:t.name,descriptionLength:t.description.length})),presets:(await ctx.agentPresets.list()).map(p=>p.id)}
+   if(body.action==='status')value={node:process.version,pid:process.pid,home,profile,tools:listTools(ctx.tools).map(t=>({name:t.name,descriptionLength:t.description.length})),presets:(await ctx.agentPresets.list()).map(p=>p.id)}
    else if(body.action==='models'){await controller.initializeDefaultModel();value=await controller.modelCatalog()}
    else if(body.action==='select-model')value=await controller.selectModel({sessionId:body.sessionId,provider:body.provider,model:body.model})
    else if(body.action==='plugins')value=(await ctx.get('pluginManager').listPlugins()).map(p=>({id:p.entryId,module:p.moduleName,enabled:p.enabled,phase:p.fiberPhase}))
@@ -38,13 +38,13 @@ export async function apply(ctx,config){
     if(!['chief_project','workbench_git','workbench_git_issue','workbench_git_write','workbench_browser','workbench_browser_act','workbench_desktop','workbench_output'].includes(body.name))throw Error('Tool not exposed by this test bridge')
     const resolved=await controller.resolveAgent(body.sessionId)
     if(resolved.error)throw Error(resolved.error.message)
-    const signal=AbortSignal.timeout(65000),toolSet=await ctx.tools.resolve({agent:resolved.agent,modelSelection:resolved.agent.model.current(),signal})
-    try{value=await ctx.tools.execute({calls:[{type:'tool-call',id:`acceptance-${Date.now()}`,name:body.name,arguments:JSON.stringify(body.args)}],agent:resolved.agent,signal,toolSet})}finally{toolSet.dispose()}
+    const signal=AbortSignal.timeout(65000),toolSet=await resolveToolSet(ctx.tools,resolved.agent,signal)
+    try{value=await ctx.tools.execute({calls:[{type:'tool-call',id:`acceptance-${Date.now()}`,name:body.name,arguments:JSON.stringify(body.args)}],agent:resolved.agent,signal,...toolSet?{toolSet}:{}})}finally{toolSet?.dispose()}
    }else if(body.action==='admitted-tools'){
     const resolved=await controller.resolveAgent(body.sessionId)
     if(resolved.error)throw Error(resolved.error.message)
-    const toolSet=await ctx.tools.resolve({agent:resolved.agent,modelSelection:resolved.agent.model.current(),signal:AbortSignal.timeout(10000)})
-    try{value=ctx.tools.definitions(resolved.agent,toolSet).map(t=>({name:t.name,characters:t.description.length}))}finally{toolSet.dispose()}
+    const toolSet=await resolveToolSet(ctx.tools,resolved.agent,AbortSignal.timeout(10000))
+    try{value=listTools(ctx.tools,resolved.agent,toolSet).map(t=>({name:t.name,characters:t.description.length}))}finally{toolSet?.dispose()}
    }else if(body.action==='chief-command'){
     if(!/^\/(home|where|switch|resume)(?:\s|$)/.test(body.line))throw Error('Only navigation/control commands are exposed')
     // The bridge token authenticates this isolated test operator. Exercise the
@@ -74,4 +74,14 @@ export async function apply(ctx,config){
  })
  await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(config.port,'127.0.0.1',resolve)})
  ctx.effect(()=>()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections()}),'isolated Desktop probe')
+}
+
+// DSH 0.2.2: ctx.tools.definitions(scope, toolSet) and ctx.tools.resolve(); 0.2.3: ctx.tools.getAll(scope), no step admission object.
+function listTools(tools,scope,toolSet){
+ if(typeof tools.definitions==='function')return tools.definitions(scope,toolSet)
+ if(typeof tools.getAll==='function')return tools.getAll(scope)
+ throw Error('ctx.tools exposes neither definitions() nor getAll(); unsupported DSH host')
+}
+function resolveToolSet(tools,agent,signal){
+ return typeof tools.resolve==='function'?tools.resolve({agent,modelSelection:agent.model.current(),signal}):undefined
 }
